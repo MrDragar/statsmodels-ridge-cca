@@ -15,7 +15,6 @@ import subprocess
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
-from zipfile import ZipFile
 
 import numpy as np
 from scipy.linalg import subspace_angles
@@ -33,6 +32,7 @@ from benchmarks.methods import (
     preprocessing,
     tune_python,
 )
+from benchmarks.real_data import load_real
 from benchmarks.synthetic import make_cca_data
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,7 +155,8 @@ def evaluate(model, x, y, data=None, test=None):
     if data is not None:
         ax, ay = model.x_coef, model.y_coef
         population = np.diag(ax.T @ data.cov_xy @ ay) / (
-            np.linalg.norm(ax, axis=0) * np.linalg.norm(ay, axis=0))
+            np.sqrt(np.sum(ax * (data.cov_xx @ ax), axis=0))
+            * np.sqrt(np.sum(ay * (data.cov_yy @ ay), axis=0)))
         result['population_correlations_of_fitted_projections'] = population.tolist()
         truth = np.zeros(len(population))
         truth[:len(data.correlations)] = data.correlations
@@ -246,25 +247,6 @@ def run_case(worker, x, y, settings, seed, k, data=None, test=None):
     return {'methods': records, 'correctness': checks}
 
 
-def load_real():
-    path = ROOT / 'data/raw/nutrimouse'
-    nutri = (np.loadtxt(path / 'gene.csv', delimiter=','),
-             np.loadtxt(path / 'lipid.csv', delimiter=','))
-    import io
-    archive = ROOT / 'data/raw/multiple_features.zip'
-    manifest = json.loads((ROOT / 'data/sources.json').read_text())
-    expected = next(row['sha256'] for row in manifest['artifacts']
-                    if row['path'] == 'data/raw/multiple_features.zip')
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-        raise ValueError('UCI source archive checksum differs')
-    with ZipFile(archive) as z:
-        x = np.loadtxt(io.BytesIO(z.read('mfeat-fac')))
-        y = np.loadtxt(io.BytesIO(z.read('mfeat-pix')))
-    _, unique = np.unique(np.column_stack([x, y]), axis=0, return_index=True)
-    unique.sort()
-    return {'Nutrimouse': nutri, 'UCI Multiple Features (кандидат)': (x[unique], y[unique])}
-
-
 def checkpoint(report):
     save(OUT / 'proposal_results.json', report)
 
@@ -285,10 +267,12 @@ def recheck_correctness(report, worker):
         case['correctness'].update(check)
 
     for row in report['synthetic']:
-        data = make_cca_data(row['n'], row['p'], row['q'], row['population_correlations'], rng=row['seed'])
+        data = make_cca_data(row['n'], row['p'], row['q'], row['population_correlations'],
+                             rng=row['seed'], **row.get('generator', {}))
         update(row, data.x, data.y)
         print(f"Leading-subspace reference: {row['id']}", flush=True)
-    for name, (x, y) in load_real().items():
+    for name, dataset in load_real().items():
+        x, y = dataset.x, dataset.y
         entry = report['real'][name]
         for row in entry['outer_folds']:
             train = np.asarray(row['train_indices'])
@@ -333,7 +317,8 @@ def main():
         return
     sources = [source, *(ROOT / 'benchmarks' / file for file in
                         ['methods.py', 'r_baselines.R', 'synthetic.py', 'run_experiments.py',
-                         'export_results.py', 'tables.py', 'penalties.py'])]
+                         'export_results.py', 'tables.py', 'penalties.py', 'real_data.py'])]
+    sources.append(ROOT / 'data/sources.json')
     hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     report = {'scope': 'Estimation, tuned baseline comparison and correctness; no permutation tests',
               'settings': settings, 'source_sha256': hashes, 'statsmodels_base_commit': BASE,
@@ -341,14 +326,14 @@ def main():
               'packages': {p: version(p) for p in ['numpy', 'scipy', 'statsmodels', 'scikit-learn', 'cca-zoo']},
               'numerical_libraries': [{k: item.get(k) for k in ('internal_api', 'version', 'num_threads')}
                                       for item in threadpool_info()],
-              'protocol': {'synthetic': 'Full n training, exact population evaluation, 5 independent repetitions.',
-                           'real': '5 outer folds, 5 inner folds; mean signed per-fold score correlations, not pooled scores. Full-data tuned fits are recorded separately.',
+              'protocol': {'synthetic': 'Full n training, exact population evaluation using all covariance blocks, 5 independent repetitions. Latent-factor model only, proposal dimensions and population correlations.',
+                           'real': '5 outer folds, 5 inner folds on development data; mean signed per-fold correlations. TCGA retains published train=150/test=70. Full-development fit tuned on 150, evaluated once on untouched published test. Nutrimouse has outer CV only.',
                            'tuning': 'First score correlation. Identical folds and additive-ridge grid across implementations. R reuses fold SVDs in exact grid scorer; final fits use actual CCA::rcc. PMA uses its own L1-bound grid and 100 iterations.',
                            'fixed_penalty': 'The same CanCorr estimator with a predeclared fixed pair, trained on identical samples and evaluated on the same population or external folds. External scores do not select penalties.',
                            'timing': 'Wall seconds, BLAS threads=1. fit_seconds excludes tuning; Python tuned fits are separately timed repeats. R timings include fold-cache preparation and package validation check. Initial namespace/import startup and data I/O excluded.',
                            'correctness': 'Ridge reference at identical penalties; relative errors <1e-6 and max sin(principal angle)<1e-6. Classical outputs must equal pristine CanCorr exactly.',
                            'choices': 'Repetitions, signal strengths, components, grids and folds are experiment settings; only dataset dimensions come from proposal.',
-                           'uci': 'Candidate second dataset, full 1994 unique paired rows after removing six exact duplicate rows. Shuffled folds without digit labels. Writer/group identifiers unavailable; exchangeability not established.'},
+                           'tcga': 'Pinned mixOmics breast.TCGA mRNA/miRNA, no subtype labels. Published normalisation and feature filtering are a limitation. Dataset chosen by paired assays and p>n, before fitting. UCI is historical, excluded from current comparisons.'},
               'synthetic': [], 'real': {}}
     if args.resume:
         prior = json.loads((OUT / 'proposal_results.json').read_text())
@@ -358,27 +343,34 @@ def main():
     worker = RWorker()
     report['r_environment'] = worker.environment
     try:
-        for i, dimensions in enumerate(settings['dimensions']):
-            for j, (scenario, rho) in enumerate(settings['population_correlations'].items()):
-                for rep in range(settings['repetitions']):
-                    key = f'{i}-{j}-{rep}'
-                    if any(row['id'] == key for row in report['synthetic']):
-                        continue
-                    seed = settings['seed'] + 10000 * i + 100 * j + rep * 7
-                    print(f'Synthetic {dimensions}, {scenario}, repetition {rep + 1}', flush=True)
-                    data = make_cca_data(**dimensions, correlations=rho, rng=seed)
-                    result = run_case(worker, data.x, data.y, settings, seed + 1,
-                                      settings['synthetic_components'], data=data)
-                    report['synthetic'].append(dict(id=key, **dimensions, scenario=scenario,
-                                                     repetition=rep, seed=seed,
-                                                     population_correlations=rho, **result))
-                    if args.smoke:
-                        save(OUT / 'smoke_results.json', report)
-                        return
-                    checkpoint(report)
-        for name, (x, y) in load_real().items():
+        for generator in settings['synthetic_models']:
+            structure = generator['structure']
+            for i, dimensions in enumerate(settings['dimensions']):
+                for j, (scenario, rho) in enumerate(settings['population_correlations'].items()):
+                    for rep in range(settings['repetitions']):
+                        key = f'{structure}-{i}-{j}-{rep}'
+                        if any(row['id'] == key for row in report['synthetic']):
+                            continue
+                        seed = settings['seed'] + 10000 * i + 100 * j + rep * 7
+                        print(f'Synthetic {structure}, {dimensions}, {scenario}, repetition {rep + 1}', flush=True)
+                        data = make_cca_data(**dimensions, correlations=rho, rng=seed, **generator)
+                        result = run_case(worker, data.x, data.y, settings, seed + 1,
+                                          settings['synthetic_components'], data=data)
+                        report['synthetic'].append(dict(id=key, **dimensions, scenario=scenario,
+                                                         structure=structure, generator=generator,
+                                                         repetition=rep, seed=seed,
+                                                         population_correlations=rho, **result))
+                        if args.smoke:
+                            save(OUT / 'smoke_results.json', report)
+                            return
+                        checkpoint(report)
+        for name, dataset in load_real().items():
+            x, y = dataset.x, dataset.y
             entry = report['real'].setdefault(name, {'n': len(x), 'p': x.shape[1], 'q': y.shape[1],
                                                       'outer_folds': [],
+                                                      'n_holdout': len(dataset.test[0]) if dataset.test is not None else 0,
+                                                      'data_audit': dataset.audit,
+                                                      'holdout_sha256': hashlib.sha256(b''.join(a.tobytes() for a in dataset.test)).hexdigest() if dataset.test is not None else None,
                                                       'input_sha256': hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest()})
             for j, (train, test) in enumerate(folds(len(x), settings['outer_cv'], settings['seed'] + 999)):
                 if any(row['fold'] == j for row in entry['outer_folds']):
@@ -393,7 +385,8 @@ def main():
             if 'full_data' not in entry:
                 print(f'{name}, full-data tuned fit', flush=True)
                 entry['full_data'] = run_case(worker, x, y, settings,
-                                               settings['seed'] + 3000, settings['real_components'])
+                                               settings['seed'] + 3000, settings['real_components'],
+                                               test=dataset.test)
                 checkpoint(report)
     finally:
         worker.close()

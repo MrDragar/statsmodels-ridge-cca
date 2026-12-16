@@ -32,6 +32,8 @@ def write_tables(report, path):
         'найденных проекций; test для её вычисления не нужен. Значения через «;» —',
         'первая и вторая компоненты. Все подборы используют пять внутренних folds,',
         'train-only стандартизацию и корреляцию первой компоненты как критерий.', '',
+        'Основная синтетика factor: пять латентных факторов в каждом блоке,',
+        'добавочная дисперсия факторов 9, независимый шум дисперсии 1.',
         'Компоненты сохраняют порядок своего метода. Их не переставляют и не',
         'меняют знаки по внешним результатам; Pearson correlations могут не убывать.', '',
         'Время — секунды, один поток BLAS; показаны фактические реализации.',
@@ -46,45 +48,48 @@ def write_tables(report, path):
         'дополнительно включает проверку cached scorer одним package fit на fold.',
         'Permutation tests и p-values отсутствуют.', '',
     ]
-    for dims in report['settings']['dimensions']:
-        rows = [row for row in report['synthetic'] if all(row[k] == v for k, v in dims.items())]
-        lines += [f"## Синтетика: n={dims['n']}, p={dims['p']}, q={dims['q']}", '',
-                  '| Метод | ρ=(0,0) | ρ=(.8,0) | ρ=(.8,.5) | Fit, с | Подбор + refit, с |',
-                  '|---|---|---|---|---:|---:|']
-        for method in METHODS:
-            cells = []
-            for scenario in report['settings']['population_correlations']:
-                group = [row['methods'][method] for row in rows if row['scenario'] == scenario]
-                values = [row['population_correlations_of_fitted_projections'] for row in group if 'error' not in row]
-                cells.append(mean_sd(values) if values else 'Неприменим / ошибка')
-                if values and len(values) < len(group):
-                    cells[-1] += f' ({len(values)}/{len(group)})'
-            successful = [row['methods'][method] for row in rows if 'error' not in row['methods'][method]]
-            times = [row['fit_seconds'] for row in successful]
-            total = [row['selection_and_refit_seconds'] for row in successful if 'selection_and_refit_seconds' in row]
-            lines.append('| ' + ' | '.join([LABELS[method], *cells,
-                                             mean_sd(times) if times else '—',
-                                             mean_sd(total) if total else '—']) + ' |')
-        lines += ['', 'Углы к истинному подпространству (максимальный угол, градусы; меньше лучше):', '',
-                  '| Метод | Одна связь: X / Y | Две связи: X / Y |', '|---|---|---|']
-        for method in METHODS:
-            cells = []
-            for scenario in ('one_link', 'two_links'):
-                group = [row['methods'][method] for row in rows if row['scenario'] == scenario
-                         and 'error' not in row['methods'][method]]
-                if not group:
-                    cells.append('—')
-                    continue
-                cells.append(' / '.join(mean_sd([max(row[view + '_subspace_angles_degrees'])
-                                                  for row in group]) for view in ('x', 'y')))
-            lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
-        lines += ['', 'Выбранные пары параметров: пара × число повторений.', '',
-                  '| Метод | Нет связей | Одна связь | Две связи |', '|---|---|---|---|']
-        for method in ('ridge_cancorr', 'cca_zoo', 'r_ridge', 'r_pma'):
-            cells = [penalty_counts([row['methods'][method] for row in rows if row['scenario'] == scenario])
-                     for scenario in report['settings']['population_correlations']]
-            lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
-        lines.append('')
+    for model in report['settings'].get('synthetic_models', [{'structure': 'factor'}]):
+        structure = model['structure']
+        for dims in report['settings']['dimensions']:
+            rows = [row for row in report['synthetic'] if row.get('structure', 'factor') == structure
+                    and all(row[k] == v for k, v in dims.items())]
+            lines += [f"## Синтетика {structure}: n={dims['n']}, p={dims['p']}, q={dims['q']}", '',
+                      '| Метод | ρ=(0,0) | ρ=(.8,0) | ρ=(.8,.5) | Fit, с | Подбор + refit, с |',
+                      '|---|---|---|---|---:|---:|']
+            for method in METHODS:
+                cells = []
+                for scenario in report['settings']['population_correlations']:
+                    group = [row['methods'][method] for row in rows if row['scenario'] == scenario]
+                    values = [row['population_correlations_of_fitted_projections'] for row in group if 'error' not in row]
+                    cells.append(mean_sd(values) if values else 'Неприменим / ошибка')
+                    if values and len(values) < len(group):
+                        cells[-1] += f' ({len(values)}/{len(group)})'
+                successful = [row['methods'][method] for row in rows if 'error' not in row['methods'][method]]
+                times = [row['fit_seconds'] for row in successful]
+                total = [row['selection_and_refit_seconds'] for row in successful if 'selection_and_refit_seconds' in row]
+                lines.append('| ' + ' | '.join([LABELS[method], *cells,
+                                                 mean_sd(times) if times else '—',
+                                                 mean_sd(total) if total else '—']) + ' |')
+            lines += ['', 'Углы к истинному подпространству (максимальный угол, градусы; меньше лучше):', '',
+                      '| Метод | Одна связь: X / Y | Две связи: X / Y |', '|---|---|---|']
+            for method in METHODS:
+                cells = []
+                for scenario in ('one_link', 'two_links'):
+                    group = [row['methods'][method] for row in rows if row['scenario'] == scenario
+                             and 'error' not in row['methods'][method]]
+                    if not group:
+                        cells.append('—')
+                        continue
+                    cells.append(' / '.join(mean_sd([max(row[view + '_subspace_angles_degrees'])
+                                                      for row in group]) for view in ('x', 'y')))
+                lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
+            lines += ['', 'Выбранные пары параметров: пара × число повторений.', '',
+                      '| Метод | Нет связей | Одна связь | Две связи |', '|---|---|---|---|']
+            for method in ('ridge_cancorr', 'cca_zoo', 'r_ridge', 'r_pma'):
+                cells = [penalty_counts([row['methods'][method] for row in rows if row['scenario'] == scenario])
+                         for scenario in report['settings']['population_correlations']]
+                lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
+            lines.append('')
     for name, entry in report['real'].items():
         lines += [f"## {name}: n={entry['n']}, p={entry['p']}, q={entry['q']}", '',
                   'Внешняя 5-fold оценка: среднее ± SD корреляций по пяти внешним folds.',
@@ -110,21 +115,37 @@ def write_tables(report, path):
                      for row in entry['outer_folds']]
             lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
         lines.append('')
+        if entry.get('n_holdout'):
+            lines += [f"### Опубликованный test: {entry['n_holdout']} отдельных объектов", '',
+                      f"Подбор и обучение используют только исходные {entry['n']} train-объектов.",
+                      'Каждая корреляция ниже — одна оценка на отдельном test, std отсутствует.',
+                      'Test не участвует в подборе параметров и оценке nested CV.', '',
+                      '| Метод | Test-корреляции: 1; 2; 3 |', '|---|---|']
+            for method in METHODS:
+                result = entry['full_data']['methods'][method]
+                scores = result.get('test_correlations')
+                lines.append('| ' + LABELS[method] + ' | ' + (
+                    '; '.join(f'{v:.4f}' for v in scores) if scores else 'Неприменим / ошибка') + ' |')
+            lines += ['', 'Ограничение TCGA: опубликованный нормализованный и отфильтрованный',
+                      'поднабор. Исходная подготовка авторов не переобучается внутри folds.', '']
     lines += ['## Подбор штрафов против фиксированной пары', '',
               'Сравнивается первая компонента одного и того же CanCorr: K-fold подбор',
               'и заранее фиксированная пара. Обучающие данные и внешняя оценка одинаковы.',
               'Синтетика: популяционная корреляция найденных проекций. Реальные данные:',
-              'test-корреляция на внешних folds; итоговые full-data fits сюда не входят.',
-              'Все значения — mean ± sample std. Разность CV − fixed сначала',
+              'test-корреляция на внешних folds и опубликованном test приводится раздельно.',
+              'Повторы — mean ± sample std, опубликованный test — одна оценка без std.',
+              'Разность CV − fixed сначала',
               'считается внутри каждого повторения/fold, затем агрегируется.',
               'Это сравнение с одним контролем, а не доказательство оптимальности штрафов.', '',
               '| Данные | Фиксированная пара | CV | Fixed | CV − fixed |',
               '|---|---|---|---|---|']
     for row in penalty_tables(report)['penalty_selection_summary.csv']:
         name = (f"{row['n']}, {row['p']}, {row['q']}; {row['scenario']}"
-                if row['dataset'] == 'synthetic' else row['dataset'])
+                if row['dataset'] == 'synthetic' else row['dataset'] + '; ' + row['evaluation'])
+        if row['dataset'] == 'synthetic':
+            name = row['structure'] + '; ' + name
         cells = [f"{row[p + '_mean']:.4f} ± {row[p + '_std']:.4f}"
-                 if row[p + '_std'] is not None else '—'
+                 if row[p + '_std'] is not None else f"{row[p + '_mean']:.4f} (одна оценка)"
                  for p in ('cv_correlation', 'fixed_correlation', 'difference')]
         lines.append('| ' + ' | '.join([name, f"({row['fixed_penalty_x']:g}, {row['fixed_penalty_y']:g})", *cells]) + ' |')
     lines += ['', 'Полные validation grids с mean/std каждого кандидата — `penalty_grid.csv`;',
@@ -143,9 +164,13 @@ def write_tables(report, path):
               '| Данные | Проверок | Max relative error roots | Max relative error correlations | Max угол X / Y, ° | Пройдено |',
               '|---|---:|---:|---:|---|---:|']
     groups = []
-    for dims in report['settings']['dimensions']:
-        checks = [row['correctness'] for row in report['synthetic'] if all(row[k] == v for k, v in dims.items())]
-        groups.append((f"{dims['n']}, {dims['p']}, {dims['q']}", checks))
+    for model in report['settings'].get('synthetic_models', [{'structure': 'factor'}]):
+        for dims in report['settings']['dimensions']:
+            structure = model['structure']
+            checks = [row['correctness'] for row in report['synthetic']
+                      if row.get('structure', 'factor') == structure
+                      and all(row[k] == v for k, v in dims.items())]
+            groups.append((f"{structure}; {dims['n']}, {dims['p']}, {dims['q']}", checks))
     for name, entry in report['real'].items():
         groups.append((name, [row['correctness'] for row in entry['outer_folds']] + [entry['full_data']['correctness']]))
     all_checks = []
@@ -167,9 +192,8 @@ def write_tables(report, path):
               'Совпадение пары не является условием Correctness: при близких CV scores возможны различия.', '',
               'Параметры каждой внешней модели, все CV scores, предупреждения, ошибки и',
               'principal angles сохранены в [proposal_results.json](proposal_results.json).',
-              'UCI остаётся кандидатом второго набора; использованы все уникальные пары,',
-              'без искусственного сокращения train до 100 объектов. Writer/group IDs',
-              'отсутствуют, поэтому ограничение независимости остаётся.', '']
+              'Второй набор: TCGA breast, mRNA/miRNA, исходный split 150/70.',
+              'UCI исключён из актуальных сравнений. Предыдущий benchmark сохранён отдельно.', '']
     errors = {}
     records = [row['methods'] for row in report['synthetic']]
     for entry in report['real'].values():

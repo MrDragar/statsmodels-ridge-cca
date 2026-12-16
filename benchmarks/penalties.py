@@ -5,6 +5,8 @@ from itertools import product
 
 import numpy as np
 
+from benchmarks.real_data import dataset_id
+
 
 def mean_std(values):
     values = np.asarray(values, dtype=float)
@@ -14,15 +16,16 @@ def mean_std(values):
 
 def experiment_cases(report):
     for case in report['synthetic']:
-        yield {'dataset': 'synthetic', **{k: case[k] for k in
+        yield {'dataset': 'synthetic', 'structure': case.get('structure', 'factor'), **{k: case[k] for k in
                ('n', 'p', 'q', 'scenario', 'repetition', 'seed')}}, case, 'population'
     for name, entry in report['real'].items():
-        dataset = 'nutrimouse' if name == 'Nutrimouse' else 'uci_multiple_features' if name.startswith('UCI ') else name
+        dataset = dataset_id(name)
         base = {'dataset': dataset, **{k: entry[k] for k in ('n', 'p', 'q')}}
         for case in entry['outer_folds']:
             yield {**base, 'phase': 'outer_fold', 'fold': case['fold'] + 1}, case, 'external_test'
         if 'full_data' in entry:
-            yield {**base, 'phase': 'full_data', 'fold': None}, entry['full_data'], 'not_available'
+            phase = 'published_test' if entry.get('n_holdout') else 'full_data'
+            yield {**base, 'phase': phase, 'fold': None}, entry['full_data'], 'published_test' if entry.get('n_holdout') else 'not_available'
 
 
 def penalty_tables(report):
@@ -57,7 +60,7 @@ def penalty_tables(report):
                             'evaluation_correlation': record[field][0] if field in record and evaluation != 'not_available' else None})
         tuned, fixed = (case['methods'].get(name, {}) for name in ('ridge_cancorr', 'ridge_fixed'))
         if evaluation != 'not_available' and field in tuned and field in fixed:
-            key = (context['dataset'], context['n'], context['p'], context['q'], context.get('scenario'), evaluation)
+            key = (context['dataset'], context.get('structure'), context['n'], context['p'], context['q'], context.get('scenario'), evaluation)
             paired[key].append((tuned[field][0], fixed[field][0], tuple(fixed['penalty'])))
     summary = []
     for key, pairs in paired.items():
@@ -65,7 +68,7 @@ def penalty_tables(report):
             raise ValueError('Fixed penalties must agree within a comparison group')
         tuned, fixed = np.asarray([pair[:2] for pair in pairs]).T
         difference = tuned - fixed
-        row = dict(zip(('dataset', 'n', 'p', 'q', 'scenario', 'evaluation'), key))
+        row = dict(zip(('dataset', 'structure', 'n', 'p', 'q', 'scenario', 'evaluation'), key))
         row.update(component=1, n_pairs=len(pairs),
                    fixed_penalty_x=pairs[0][2][0], fixed_penalty_y=pairs[0][2][1])
         for prefix, values in [('cv_correlation', tuned), ('fixed_correlation', fixed), ('difference', difference)]:
@@ -99,9 +102,13 @@ def plot_penalties(report, tables, directory):
         plt.close(fig)
 
     with plt.rc_context(style):
-        fig, axes = plt.subplots(2, report['settings']['outer_cv'], figsize=(16, 6.8),
+        datasets = [(dataset_id(name), 'TCGA' if name.startswith('TCGA ') else name)
+                    for name in report['real']]
+        if not datasets:
+            return
+        fig, axes = plt.subplots(len(datasets), report['settings']['outer_cv'], figsize=(16, 3.4 * len(datasets)),
                                  squeeze=False, layout='constrained')
-        for row, (dataset, label) in enumerate([('nutrimouse', 'Nutrimouse'), ('uci_multiple_features', 'UCI')]):
+        for row, (dataset, label) in enumerate(datasets):
             selected = [r for r in grid if r['dataset'] == dataset and r.get('phase') == 'outer_fold']
             finite = [r['validation_correlation_mean'] for r in selected if r['validation_correlation_mean'] is not None]
             if not finite:
@@ -127,23 +134,25 @@ def plot_penalties(report, tables, directory):
 
         dimensions = report['settings']['dimensions']
         scenarios = list(report['settings']['population_correlations'])
-        fig, axes = plt.subplots(len(dimensions), len(scenarios), figsize=(11, 10),
-                                 squeeze=False, layout='constrained')
-        for row, dims in enumerate(dimensions):
-            for col, scenario in enumerate(scenarios):
-                ax = axes[row, col]
-                counts = np.zeros((len(values), len(values)), dtype=int)
-                for choice in choices:
-                    if choice['dataset'] == 'synthetic' and choice['scenario'] == scenario and all(choice[k] == v for k, v in dims.items()):
-                        counts[values.index(choice['penalty_x']), values.index(choice['penalty_y'])] += 1
-                im = ax.imshow(counts, origin='lower', vmin=0, vmax=report['settings']['repetitions'], cmap='Blues')
-                for i in range(len(values)):
-                    for j in range(len(values)):
-                        ax.text(j, i, str(counts[i, j]), ha='center', va='center',
-                                color='white' if counts[i, j] > report['settings']['repetitions'] / 2 else 'black')
-                ax.set_title(f"{scenario.replace('_', ' ')}; n={dims['n']}, p={dims['p']}, q={dims['q']}")
-                axes_labels(ax)
-        fig.colorbar(im, ax=list(axes.flat), label='Number of selections', shrink=.6,
-                     ticks=range(report['settings']['repetitions'] + 1))
-        fig.suptitle('CanCorr ridge: selected penalties across independent synthetic datasets', fontsize=11)
-        save(fig, 'penalty_frequencies_synthetic.png')
+        structures = [m['structure'] for m in report['settings'].get('synthetic_models', [{'structure': 'factor'}])]
+        for index, structure in enumerate(structures):
+            fig, axes = plt.subplots(len(dimensions), len(scenarios), figsize=(11, 10),
+                                     squeeze=False, layout='constrained')
+            for row, dims in enumerate(dimensions):
+                for col, scenario in enumerate(scenarios):
+                    ax = axes[row, col]
+                    counts = np.zeros((len(values), len(values)), dtype=int)
+                    for choice in choices:
+                        if choice['dataset'] == 'synthetic' and choice['structure'] == structure and choice['scenario'] == scenario and all(choice[k] == v for k, v in dims.items()):
+                            counts[values.index(choice['penalty_x']), values.index(choice['penalty_y'])] += 1
+                    im = ax.imshow(counts, origin='lower', vmin=0, vmax=report['settings']['repetitions'], cmap='Blues')
+                    for i in range(len(values)):
+                        for j in range(len(values)):
+                            ax.text(j, i, str(counts[i, j]), ha='center', va='center',
+                                    color='white' if counts[i, j] > report['settings']['repetitions'] / 2 else 'black')
+                    ax.set_title(f"{scenario.replace('_', ' ')}; n={dims['n']}, p={dims['p']}, q={dims['q']}")
+                    axes_labels(ax)
+            fig.colorbar(im, ax=list(axes.flat), label='Number of selections', shrink=.6,
+                         ticks=range(report['settings']['repetitions'] + 1))
+            fig.suptitle(f'CanCorr ridge: selected penalties, synthetic {structure}', fontsize=11)
+            save(fig, 'penalty_frequencies_synthetic' + (f'_{structure}' if index else '') + '.png')

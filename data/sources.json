@@ -3,7 +3,8 @@
   "revisions": {
     "statsmodels/statsmodels": "295b96e65000793aeaf9a95fd7e97e73bace6557",
     "cran/CCA": "969734bb9dda03fff4ef38443aec869165ca6d59",
-    "andersonwinkler/PermCCA": "5046146c4882a68896cac95f92132e62c5628669"
+    "andersonwinkler/PermCCA": "5046146c4882a68896cac95f92132e62c5628669",
+    "mixOmicsTeam/mixOmics": "54ada5c074a34a3466d2f30c54c54e43753170d3"
   },
   "artifacts": [
     {
@@ -117,6 +118,28 @@
       "bytes": 1422044,
       "sha256": "7f2c77f9da0b1765ccd00fe236628488f1645a0e8d14e2f38bdcc85d2ea477dd",
       "rehydrate": false
+    },
+    {
+      "url": "https://raw.githubusercontent.com/mixOmicsTeam/mixOmics/54ada5c074a34a3466d2f30c54c54e43753170d3/data/breast.TCGA.rda",
+      "path": "data/raw/breast.TCGA.rda",
+      "bytes": 734724,
+      "sha256": "0812db063ceee018470b59249a27289e8231909b9ec858c9b3e8fc9ead67af48",
+      "rehydrate": true
+    },
+    {
+      "url": "https://raw.githubusercontent.com/mixOmicsTeam/mixOmics/54ada5c074a34a3466d2f30c54c54e43753170d3/man/breast.TCGA.Rd",
+      "path": "research/cache/mixOmics/breast.TCGA.Rd",
+      "bytes": 2367,
+      "sha256": "9e9fe51b774aa15cf3132a07f12b7002093df4cb914571b157e1218d5e0323ed",
+      "rehydrate": true
+    },
+    {
+      "url": "https://raw.githubusercontent.com/mixOmicsTeam/mixOmics/54ada5c074a34a3466d2f30c54c54e43753170d3/DESCRIPTION",
+      "path": "research/cache/mixOmics/DESCRIPTION",
+      "bytes": 3573,
+      "sha256": "9207d979517e5c012f92987ea8f820e5604c4eb698f556197515a326993c72da",
+      "rehydrate": true
     }
-  ]
+  ],
+  "additional_audit_date": "2026-12-16"
 }

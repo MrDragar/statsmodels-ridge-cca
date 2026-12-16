@@ -55,6 +55,7 @@ def main():
                                             "CONTRIBUTING.md", "AGENTS.md"]),
         "cran/CCA": ("master", ["DESCRIPTION", "NAMESPACE", "R/rcc.R", "R/comput.R",
                                   "man/nutrimouse.Rd"]),
+        "mixOmicsTeam/mixOmics": ("master", ["DESCRIPTION", "man/breast.TCGA.Rd"]),
         "andersonwinkler/PermCCA": ("master", ["permcca.m", "README.md"]),
     }
     for repo, (ref, paths) in repositories.items():
@@ -65,6 +66,9 @@ def main():
                  f"research/cache/{repo.split('/')[-1]}/{path}")
     save("https://archive.ics.uci.edu/static/public/72/multiple+features.zip",
          "data/raw/multiple_features.zip")
+    save("https://raw.githubusercontent.com/mixOmicsTeam/mixOmics/"
+         + revisions["mixOmicsTeam/mixOmics"] + "/data/breast.TCGA.rda",
+         "data/raw/breast.TCGA.rda")
     save("https://archive.ics.uci.edu/dataset/72/multiple+features",
          "research/cache/uci_multiple_features.html", rehydrate=False)
     for package in ["statsmodels", "cca-zoo", "scikit-learn"]:

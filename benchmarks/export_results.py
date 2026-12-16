@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from benchmarks.penalties import penalty_tables, plot_penalties
+from benchmarks.real_data import dataset_id
 from benchmarks.run_experiments import METHODS, OUT
 from benchmarks.tables import write_tables
 
@@ -96,39 +97,39 @@ def csv_tables(report):
     synthetic, real, times, checks = [], [], [], defaultdict(list)
     for case in report['synthetic']:
         context = {k: case[k] for k in ('n', 'p', 'q', 'scenario', 'repetition', 'seed')}
-        context = {'dataset': 'synthetic', **context}
+        context = {'dataset': 'synthetic', 'structure': case.get('structure', 'factor'), **context}
         rows, elapsed = case_rows(case, context, report['settings'].get('synthetic_components', 1),
                                  True, report['settings'])
         synthetic.extend(rows)
         times.extend(elapsed)
-        checks[('synthetic', case['n'], case['p'], case['q'])].append(case['correctness'])
+        checks[('synthetic', case['n'], case['p'], case['q'], context['structure'])].append(case['correctness'])
     for name, entry in report['real'].items():
-        dataset = 'nutrimouse' if name == 'Nutrimouse' else 'uci_multiple_features' if name.startswith('UCI ') else name
+        dataset = dataset_id(name)
         context = {'dataset': dataset, **{k: entry[k] for k in ('n', 'p', 'q')}}
         cases = [('outer_fold', row['fold'] + 1, row) for row in entry['outer_folds']]
         if 'full_data' in entry:
-            cases.append(('full_data', None, entry['full_data']))
+            cases.append(('published_test' if entry.get('n_holdout') else 'full_data', None, entry['full_data']))
         for phase, fold, case in cases:
             current = {**context, 'phase': phase, 'fold': fold,
                        'n_train': len(case['train_indices']) if phase == 'outer_fold' else entry['n'],
-                       'n_test': len(case['test_indices']) if phase == 'outer_fold' else None}
+                       'n_test': len(case['test_indices']) if phase == 'outer_fold' else entry.get('n_holdout') or None}
             rows, elapsed = case_rows(case, current, report['settings'].get('real_components', 3),
                                      False, report['settings'])
             real.extend(rows)
             times.extend(elapsed)
-            checks[(dataset, entry['n'], entry['p'], entry['q'])].append(case['correctness'])
-    syn_summary = summarize(synthetic, ['n', 'p', 'q', 'scenario', 'method', 'component'], 'population_correlation')
+            checks[(dataset, entry['n'], entry['p'], entry['q'], None)].append(case['correctness'])
+    syn_summary = summarize(synthetic, ['structure', 'n', 'p', 'q', 'scenario', 'method', 'component'], 'population_correlation')
     real_summary = summarize([r for r in real if r['phase'] == 'outer_fold'],
                              ['dataset', 'n', 'p', 'q', 'method', 'component'], 'test_correlation')
     for row in real_summary:
         row['n_folds'] = row.pop('n_runs')
         row['n_total_folds'] = row.pop('n_total')
         full = next((r for r in real if r['dataset'] == row['dataset'] and r['method'] == row['method']
-                     and r['phase'] == 'full_data' and r['component'] == row['component']), {})
+                     and r['phase'] in ('full_data', 'published_test') and r['component'] == row['component']), {})
         row.update(full_data_penalty_x=full.get('penalty_x'), full_data_penalty_y=full.get('penalty_y'))
     correctness = []
-    for (dataset, n, p, q), group in checks.items():
-        row = {'dataset': dataset, 'n': n, 'p': p, 'q': q,
+    for (dataset, n, p, q, structure), group in checks.items():
+        row = {'dataset': dataset, 'structure': structure, 'n': n, 'p': p, 'q': q,
                'n_checks': len(group), 'n_passed': sum(c['passed'] for c in group)}
         for field in ('roots_max_relative_error', 'pearson_max_relative_error'):
             row[field] = maximum([c.get(field) for c in group])
@@ -140,6 +141,7 @@ def csv_tables(report):
         correctness.append(row)
     return {'synthetic_summary.csv': syn_summary, 'synthetic_runs.csv': synthetic,
             'real_summary.csv': real_summary, 'real_runs.csv': real,
+            'real_holdout.csv': [r for r in real if r['phase'] == 'published_test'],
             'correctness.csv': correctness, 'runtime.csv': times, **penalty_tables(report)}
 
 
@@ -183,35 +185,41 @@ def plots(tables, settings, directory):
         plt.close(fig)
 
     with plt.rc_context(style):
-        fig, axes = plt.subplots(2, 3, figsize=(15, 8.5), layout='constrained')
-        for col, dims in enumerate(settings['dimensions']):
-            for row, scenario in enumerate(('one_link', 'two_links')):
-                ax = axes[row, col]
-                selected = [r for r in tables['synthetic_summary.csv'] if r['scenario'] == scenario
-                            and all(r[k] == v for k, v in dims.items())]
-                components = 1 if scenario == 'one_link' else 2
-                points(ax, selected, components)
-                for j, rho in enumerate(settings['population_correlations'][scenario]):
-                    ax.axvline(rho, color=colors[j], linestyle='--', linewidth=.8)
-                ax.set_xlim(-.05, .9)
-                ax.set_xlabel('Population correlation of fitted projections')
-                ax.set_title(f"n={dims['n']}, p={dims['p']}, q={dims['q']}\n"
-                             + ('One link' if row == 0 else 'Two links'))
-        fig.suptitle(f"Synthetic data: mean ± sample SD over {settings['repetitions']} datasets. Dashed lines: planted correlations", fontsize=11)
-        fig.legend([Line2D([], [], color=c, marker='o', linestyle='') for c in colors[:2]],
-                   ['Component 1', 'Component 2'], loc='outside lower center', ncol=2, frameon=False)
-        save(fig, 'synthetic_correlations')
+        structures = [m['structure'] for m in settings.get('synthetic_models', [{'structure': 'factor'}])]
+        for index, structure in enumerate(structures):
+            fig, axes = plt.subplots(2, len(settings['dimensions']), figsize=(15, 8.5),
+                                     squeeze=False, layout='constrained')
+            for col, dims in enumerate(settings['dimensions']):
+                for row, scenario in enumerate(('one_link', 'two_links')):
+                    ax = axes[row, col]
+                    selected = [r for r in tables['synthetic_summary.csv'] if r['scenario'] == scenario
+                                and r['structure'] == structure and all(r[k] == v for k, v in dims.items())]
+                    components = 1 if scenario == 'one_link' else 2
+                    points(ax, selected, components)
+                    for j, rho in enumerate(settings['population_correlations'][scenario]):
+                        ax.axvline(rho, color=colors[j], linestyle='--', linewidth=.8)
+                    ax.set_xlim(-.05, .9)
+                    ax.set_xlabel('Population correlation of fitted projections')
+                    ax.set_title(f"n={dims['n']}, p={dims['p']}, q={dims['q']}\n"
+                                 + ('One link' if row == 0 else 'Two links'))
+            fig.suptitle(f"Synthetic {structure}: mean ± sample SD over {settings['repetitions']} datasets. Dashed lines: planted correlations", fontsize=11)
+            fig.legend([Line2D([], [], color=c, marker='o', linestyle='') for c in colors[:2]],
+                       ['Component 1', 'Component 2'], loc='outside lower center', ncol=2, frameon=False)
+            save(fig, 'synthetic_correlations' + (f'_{structure}' if index else ''))
 
-        fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), layout='constrained')
+        datasets = list(dict.fromkeys(r['dataset'] for r in tables['real_summary.csv']))
+        if not datasets:
+            return
+        fig, axes = plt.subplots(1, len(datasets), figsize=(6 * len(datasets), 5.2),
+                                 squeeze=False, layout='constrained')
         valid = [r for r in tables['real_summary.csv'] if r['correlation_mean'] is not None]
         lower = min(r['correlation_mean'] - (r['correlation_std'] or 0) for r in valid)
         upper = max(r['correlation_mean'] + (r['correlation_std'] or 0) for r in valid)
-        for ax, dataset, title in zip(axes, ('nutrimouse', 'uci_multiple_features'),
-                                       ('Nutrimouse', 'UCI Multiple Features')):
+        for ax, dataset in zip(axes.flat, datasets):
             selected = [r for r in tables['real_summary.csv'] if r['dataset'] == dataset]
             points(ax, selected, 3)
             ax.set_xlim(min(-.05, lower - .04), max(1.02, upper + .04))
-            ax.set_title(title)
+            ax.set_title({'nutrimouse': 'Nutrimouse', 'tcga_breast': 'TCGA breast (mRNA-miRNA)'}.get(dataset, dataset))
             ax.set_xlabel('Outer-fold correlation')
         fig.suptitle(f"Real data: mean ± sample SD over {settings['outer_cv']} outer folds", fontsize=11)
         fig.legend([Line2D([], [], color=c, marker='o', linestyle='') for c in colors],

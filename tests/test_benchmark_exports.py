@@ -93,3 +93,26 @@ def test_finish_outputs_normalizes_in_memory_arrays(monkeypatch):
     monkeypatch.setattr(export_results, 'write_outputs', lambda data, path: exported.append(data))
     run_experiments.finish_outputs(report)
     assert exported[0] == sample_report()
+
+
+def test_published_test_is_separate_from_outer_cv_and_keeps_single_score():
+    report = sample_report()
+    case = copy.deepcopy(report['synthetic'][0])
+    case.update(fold=0, train_indices=[0, 1, 2], test_indices=[3])
+    case['methods']['ridge_cancorr']['test_correlations'] = [.4]
+    case['methods']['ridge_fixed']['test_correlations'] = [.3]
+    final = copy.deepcopy(case)
+    final['methods']['ridge_cancorr']['test_correlations'] = [.7]
+    final['methods']['ridge_fixed']['test_correlations'] = [.6]
+    report['real']['TCGA breast (mRNA-miRNA)'] = {
+        'n': 4, 'p': 4, 'q': 3, 'n_holdout': 2,
+        'outer_folds': [case], 'full_data': final}
+    tables = csv_tables(report)
+    row = next(r for r in tables['real_summary.csv'] if r['method'] == 'ridge_cancorr')
+    assert row['correlation_mean'] == .4
+    holdout = next(r for r in tables['real_holdout.csv'] if r['method'] == 'ridge_cancorr')
+    assert holdout['dataset'] == 'tcga_breast'
+    assert holdout['n_train'] == 4 and holdout['n_test'] == 2
+    assert holdout['phase'] == 'published_test' and holdout['test_correlation'] == .7
+    paired = next(r for r in tables['penalty_selection_summary.csv'] if r['evaluation'] == 'published_test')
+    assert paired['n_pairs'] == 1 and paired['cv_correlation_std'] is None
