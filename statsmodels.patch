@@ -1,12 +1,14 @@
 diff --git a/docs/source/multivariate.rst b/docs/source/multivariate.rst
-index 76be0d566..35afb12fe 100644
+index 76be0d566..3ff2ff041 100644
 --- a/docs/source/multivariate.rst
 +++ b/docs/source/multivariate.rst
-@@ -62,6 +62,41 @@ Canonical Correlation
+@@ -62,6 +62,87 @@ Canonical Correlation
     :toctree: generated/
  
     CanCorr
 +   select_cancorr_penalty
++   CanCorrRankTestResults
++   CanCorr.permutation_test
 +
 +Ridge canonical correlation
 +~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -40,15 +42,59 @@ index 76be0d566..35afb12fe 100644
 +on separate test observations. Neither numerical agreement with a reference
 +implementation nor a large training correlation establishes statistical
 +significance. The classical ``corr_test`` F approximation is unavailable for
-+penalized fits; a permutation test for these fits is not implemented here.
++penalized fits.
++
++Canonical rank inference
++~~~~~~~~~~~~~~~~~~~~~~~~
++
++``permutation_test`` tests the ordered hypotheses
++``H_k: rho_k = ... = rho_m = 0``, allowing earlier associations. For ridge,
++use independent inference observations, excluded from fitting, tuning,
++component selection, and preprocessing::
++
++    result = selection.model.permutation_test(
++        endog=y_inference, exog=x_inference,
++        n_components=3, n_resamples=999, rng=321)
++    print(result.summary())
++
++The model's fixed training projections are recanonicalized using ordinary
++CCA on the inference sample. These roots concern association rank within
++the retained subspaces; they are not correlations or significance tests of
++individual ridge score pairs. A rank-k association in the projected population
++implies at least rank k in the original population. Unrepresented associations
++can be missed. The number of retained directions must be chosen without
++examining inference observations.
++
++The permutation procedure removes earlier canonical coordinates, re-estimates
++CCA in each remaining tail, and uses negative log Wilks lambda. Full
++score-orthogonal canonical bases preserve complementary dimensions for unequal
++views (the separately whitened-view variant). Plus-one Monte Carlo p-values
++are adjusted by cumulative maxima (closed testing). Later-root tests are not
++guaranteed finite-sample exact: small samples and strong earlier associations
++need explicit calibration. Closed testing alone cannot repair a miscalibrated
++local test.
++
++A :class:`~statsmodels.tools.sm_exceptions.HypothesisTestWarning` is emitted
++whenever multiple permutation rank tests are requested. It reports the actual
++inference n, p and q. No universal safe cutoff in n is established; increasing
++the number of random permutations improves Monte Carlo precision but does not
++repair a miscalibrated null distribution. The result summary repeats this
++limitation. A single first-root test does not emit this later-root warning.
++
++Permutation inference requires n greater than the sum of inference view
++dimensions and full column rank. It does not implement nuisance covariates,
++clustered rows, repeated measures, or exchangeability blocks. For ordinary
++unpenalized fits, omitting inference data uses the original full views.
++The existing ``corr_test()`` remains unchanged. See method docstrings for
++the assumptions and primary references.
  
  
  MANOVA
 diff --git a/docs/source/release/version0.15.1.rst b/docs/source/release/version0.15.1.rst
-index 2588ba739..b50ea2fc4 100644
+index 2588ba739..4de9e2b2c 100644
 --- a/docs/source/release/version0.15.1.rst
 +++ b/docs/source/release/version0.15.1.rst
-@@ -155,6 +155,13 @@ New Features and Enhancements
+@@ -155,6 +155,19 @@ New Features and Enhancements
  New functions and methods
  -------------------------
  
@@ -59,14 +105,25 @@ index 2588ba739..b50ea2fc4 100644
 +  selection using signed held-out correlations. Penalized objective values
 +  are stored separately from Pearson score correlations; the classical
 +  F approximation is disabled for penalized fits.
++- Add ``CanCorr.permutation_test`` for ordered canonical rank hypotheses
++  using ordinary-CCA tails and closed testing, with independent training
++  projections for ridge fits. Later-root permutation inference requires
++  calibration and emits ``HypothesisTestWarning`` when multiple roots are
++  requested, without asserting a universal safe sample-size cutoff.
++  Return ``CanCorrRankTestResults`` and preserve ``corr_test()``.
  - Add :func:`~statsmodels.stats.diagnostic.compare_vuong`, the Vuong test for
    non-nested likelihood models, and its result class ``VuongTestResult``. The
    test supports AIC and BIC corrections and one-sided alternatives. The
 diff --git a/statsmodels/multivariate/api.py b/statsmodels/multivariate/api.py
-index 909d30615..e977d7e52 100644
+index 909d30615..0f9f5d82c 100644
 --- a/statsmodels/multivariate/api.py
 +++ b/statsmodels/multivariate/api.py
-@@ -6,11 +6,12 @@ __all__ = [
+@@ -2,15 +2,17 @@ __all__ = [
+     "MANOVA",
+     "PCA",
+     "CanCorr",
++    "CanCorrRankTestResults",
+     "Factor",
      "FactorResults",
      "MultivariateLS",
      "MultivariateLSResults",
@@ -77,18 +134,29 @@ index 909d30615..e977d7e52 100644
  
  from . import factor_rotation
 -from .cancorr import CanCorr
-+from .cancorr import CanCorr, select_cancorr_penalty
++from .cancorr import CanCorr, CanCorrRankTestResults, select_cancorr_penalty
  from .factor import Factor, FactorResults
  from .manova import MANOVA
  from .multivariate_ols import MultivariateLS, MultivariateLSResults
 diff --git a/statsmodels/multivariate/cancorr.py b/statsmodels/multivariate/cancorr.py
-index 98c561ccd..105477080 100644
+index 98c561ccd..cf6243336 100644
 --- a/statsmodels/multivariate/cancorr.py
 +++ b/statsmodels/multivariate/cancorr.py
-@@ -9,10 +9,39 @@ import scipy
+@@ -2,6 +2,9 @@
+ 
+ author: Yichuan Liu
+ """
++from itertools import islice
++import warnings
++
+ import numpy as np
+ from numpy.linalg import svd
+ import pandas as pd
+@@ -9,10 +12,82 @@ import scipy
  
  from statsmodels.base.model import Model
  from statsmodels.iolib import summary2
++from statsmodels.tools.sm_exceptions import HypothesisTestWarning
 +from statsmodels.tools.tools import Bunch
  
  from .multivariate_ols import multivariate_stats
@@ -122,10 +190,52 @@ index 98c561ccd..105477080 100644
 +    return np.clip(np.sum(xc * yc, axis=0) / denominator, -1, 1)
 +
 +
++def _permutation_cca_basis(x, y):
++    """Full orthonormal canonical bases, including unequal-view complements."""
++    if len(x) <= x.shape[1] + y.shape[1]:
++        raise ValueError(
++            "Inference requires more observations than the sum of view dimensions; "
++            "use fewer training-selected components or more independent observations"
++        )
++    bases = []
++    for z in (x, y):
++        u, s, _ = svd(z - z.mean(0), full_matrices=False)
++        if s[-1] <= s[0] * max(z.shape) * np.finfo(float).eps or s[0] == 0:
++            raise ValueError("Inference views must have full column rank")
++        bases.append(u)
++    left, roots, right = svd(bases[0].T @ bases[1], full_matrices=True)
++    return bases[0] @ left, bases[1] @ right.T, np.clip(roots, 0, 1)
++
++
++def _log_wilks(roots, axis=None):
++    """Negative log Wilks lambda, stable for small roots and perfect links."""
++    with np.errstate(divide="ignore"):
++        return -np.log1p(-np.clip(roots, 0, 1) ** 2).sum(axis=axis)
++
++
++def _permutation_cca_distribution(u, v, permutations, n_tests):
++    """Re-estimate each canonical tail after a paired-row permutation."""
++    values = []
++    iterator = iter(permutations)
++    while indices := list(islice(iterator, 64)):
++        cross = np.swapaxes(u[np.asarray(indices)], 1, 2) @ v
++        values.append(np.column_stack([
++            _log_wilks(svd(cross[:, k:, k:], compute_uv=False), axis=1)
++            for k in range(n_tests)
++        ]))
++    return np.vstack(values)
++
++
++def _validate_n_resamples(n_resamples):
++    if (isinstance(n_resamples, (bool, np.bool_))
++            or not isinstance(n_resamples, (int, np.integer)) or n_resamples < 1):
++        raise ValueError("n_resamples must be a positive integer")
++
++
  class CanCorr(Model):
      """
      Canonical correlation analysis using singular value decomposition
-@@ -42,6 +71,16 @@ class CanCorr(Model):
+@@ -42,6 +117,16 @@ class CanCorr(Model):
          Indicates whether the RHS includes a user-supplied constant. If True,
          a constant is assumed. If False, no constant is checked for. If
          None, the code checks for a constant.
@@ -142,7 +252,7 @@ index 98c561ccd..105477080 100644
      **kwargs
          Extra arguments that are used to set model properties when using the
          formula interface.
-@@ -58,6 +97,26 @@ class CanCorr(Model):
+@@ -58,6 +143,26 @@ class CanCorr(Model):
          The canonical coefficients for endog
      x_cancoef : ndarray
          The canonical coefficients for exog
@@ -169,7 +279,7 @@ index 98c561ccd..105477080 100644
  
      References
      ----------
-@@ -67,15 +126,93 @@ class CanCorr(Model):
+@@ -67,15 +172,91 @@ class CanCorr(Model):
      """
  
      def __init__(
@@ -182,12 +292,12 @@ index 98c561ccd..105477080 100644
 +            raise ValueError("standardize must be a boolean")
 +        self.standardize = bool(standardize)
          super().__init__(endog, exog, missing=missing, hasconst=hasconst, **kwargs)
+-        # Declared before `_fit` populates them, for a consistent attribute
+-        # set even if an exception occurs during fitting.
 +        # ModelData squeezes a single endogenous column to one dimension.
 +        if self.endog.ndim == 1:
 +            self.endog = self.endog[:, None]
 +        self._init_keys.extend(["penalty", "standardize"])
-         # Declared before `_fit` populates them, for a consistent attribute
-         # set even if an exception occurs during fitting.
          self.cancorr = None
          self.x_cancoef = None
          self.y_cancoef = None
@@ -265,7 +375,138 @@ index 98c561ccd..105477080 100644
  
      def _fit(self, tolerance=1e-8):
          """
-@@ -134,6 +271,10 @@ class CanCorr(Model):
+@@ -120,6 +301,130 @@ class CanCorr(Model):
+         self.x_cancoef = vx_ds.dot(u[:, :k])
+         self.y_cancoef = vy_ds.dot(v.T[:, :k])
+ 
++    def _inference_views(self, endog, exog, n_components):
++        if (endog is None) != (exog is None):
++            raise ValueError("Supply both endog and exog inference views")
++        n_components = len(self.cancorr) if n_components is None else n_components
++        if (isinstance(n_components, (bool, np.bool_))
++                or not isinstance(n_components, (int, np.integer))
++                or not 1 <= n_components <= len(self.cancorr)):
++            raise ValueError("n_components must be between 1 and the fitted component count")
++        if endog is None:
++            if self.penalty != (0., 0.):
++                raise ValueError("Ridge rank inference requires independent observations")
++            x, y = _validate_views(self.exog, self.endog, min_rows=3)
++            scope = "original views"
++        else:
++            x, y = _validate_views(exog, endog, min_rows=3)
++            if np.array_equal(x, self.exog) and np.array_equal(y, self.endog):
++                raise ValueError("Use independent inference observations, not the fitting data")
++            x, y = self.transform(x, y)
++            x, y = x[:, :n_components], y[:, :n_components]
++            scope = "independent projected subspace"
++        return x, y, n_components, scope
++
++    def permutation_test(self, *, endog=None, exog=None, n_components=None,
++                         n_resamples=999, rng=None):
++        """Test ordered canonical rank hypotheses using permutations.
++
++        Parameters
++        ----------
++        endog, exog : array_like, optional
++            Paired, independent inference observations. Both must be supplied
++            together. They must not have been used for fitting, penalty
++            selection, component selection, or preprocessing. Required for
++            ridge fits. With an unpenalized fit, omitting both tests the
++            original full views using ordinary CCA.
++        n_components : int, optional
++            Number of leading training directions retained per view when
++            inference observations are supplied. Defaults to all fitted
++            directions. Without inference observations, the number of ordered
++            hypotheses to report; all original view dimensions are retained.
++            Choose this number before examining inference observations.
++        n_resamples : int, optional
++            Number of random row permutations, excluding the observed
++            arrangement. The default is 999. Minimum possible p-value is
++            ``1 / (n_resamples + 1)``.
++        rng : int, array_like of int, numpy.random.Generator, or numpy.random.RandomState, optional
++            Entropy for permutations. Global NumPy state is not used.
++
++        Returns
++        -------
++        CanCorrRankTestResults
++            Ordered rank tests, raw and closure-adjusted p-values, and the
++            permutation null statistics.
++
++        Warns
++        -----
++        HypothesisTestWarning
++            If more than one ordered correlation is tested. Later rank-null
++            tests have no general finite-sample level guarantee. No universal
++            safe sample-size cutoff is established for this procedure.
++
++        Notes
++        -----
++        Tests ``H_k: rho_k = ... = rho_m = 0``, allowing the preceding
++        correlations to be nonzero. Uses the stepwise ordinary-CCA procedure
++        of Winkler et al. [1]_, negative log Wilks lambda, and closed testing
++        (cumulative maximum of raw p-values). Full canonical bases preserve
++        complementary dimensions when view dimensions differ. Complements
++        are orthogonal in score space, equivalent to applying the procedure
++        after separate within-view whitening; a raw-feature Euclidean
++        coefficient complement can give different permutation statistics.
++
++        With independent observations, first freeze the fitted ridge
++        projections, then perform ordinary CCA within that subspace on the
++        inference sample. These ordered roots are NOT the correlations of
++        individual ridge score pairs. A rank-k association in the projected
++        population implies at least rank k in the original population. The
++        converse need not hold. Training-only penalty selection is conditioned
++        on and is not repeated inside these permutations.
++
++        Requires independent, identically distributed paired rows and full
++        inference column rank, with n greater than the sum of dimensions.
++        No nuisance regressors, repeated-measures blocks, or clustered-row
++        adjustments are implemented. The global independence null permits
++        an exact randomization argument. Later rank-null tests use estimated
++        canonical coordinates and have no general finite-sample exactness
++        guarantee here; small samples and strong preceding roots require
++        calibration. Zero covariance implies independence for Gaussian views,
++        but not for arbitrary distributions. Do not interpret these tests as
++        distribution-free tests of zero Pearson correlation.
++
++        References
++        ----------
++        .. [1] Winkler AM, Renaud O, Smith SM, Nichols TE (2020).
++           Permutation inference for canonical correlation analysis.
++           NeuroImage 220, 117065. doi:10.1016/j.neuroimage.2020.117065.
++        """
++        _validate_n_resamples(n_resamples)
++        x, y, n_components, scope = self._inference_views(endog, exog, n_components)
++        u, v, roots = _permutation_cca_basis(x, y)
++        if n_components > 1:
++            warnings.warn(
++                "Later canonical rank permutation tests have no general "
++                "finite-sample level guarantee; small samples and strong "
++                "preceding correlations can inflate false positives "
++                f"(n={len(x)}, p={x.shape[1]}, q={y.shape[1]}). "
++                "No universal safe sample-size cutoff is established.",
++                HypothesisTestWarning,
++                stacklevel=2,
++            )
++        # Use the same numerical path as a permuted identity. Near unit roots,
++        # log Wilks amplifies rounding between the first and repeated SVDs.
++        observed = _permutation_cca_distribution(
++            u, v, [np.arange(len(x))], n_components
++        )[0]
++        generator = rng if isinstance(rng, np.random.RandomState) else np.random.default_rng(rng)
++        permutations = (generator.permutation(len(x)) for _ in range(n_resamples))
++        null = _permutation_cca_distribution(u, v, permutations, n_components)
++        exceed = (null >= observed) | np.isclose(null, observed, rtol=1e-12, atol=1e-14)
++        raw = (1 + exceed.sum(0)) / (n_resamples + 1)
++        return CanCorrRankTestResults(
++            roots[:n_components], observed, raw, null, len(x), scope
++        )
++
++
+     def corr_test(self):
+         """
+         Approximate F test
+@@ -134,6 +439,10 @@ class CanCorr(Model):
          CanCorrTestResults
              Instance holding the canonical correlation test results.
          """
@@ -276,10 +517,44 @@ index 98c561ccd..105477080 100644
          nobs, k_yvar = self.endog.shape
          nobs, k_xvar = self.exog.shape
          eigenvals = np.power(self.cancorr, 2)
-@@ -181,6 +322,82 @@ class CanCorr(Model):
+@@ -181,6 +490,205 @@ class CanCorr(Model):
          return CanCorrTestResults(stats, stats_mv)
  
  
++def _positive_penalty_fold_scores(x, y, xv, yv, penalties, standardize):
++    """Reuse training SVDs across a strictly positive penalty grid."""
++    prepared = []
++    for z, zv in ((x, xv), (y, yv)):
++        mean = z.mean(0)
++        centered = z - mean
++        scale = centered.std(0, ddof=1) if standardize else np.ones(z.shape[1])
++        scale[scale == 0] = 1
++        u, s, vt = svd(centered / scale, full_matrices=False)
++        rank = np.sum(s > max(1e-8, s[0] * max(z.shape) * np.finfo(float).eps))
++        if not rank:
++            raise ValueError("Each view must have nonzero numerical rank")
++        trace_per_feature = np.sum(s ** 2) / z.shape[1]
++        validation = ((zv - mean) / scale) @ vt[:rank].T
++        prepared.append((u[:, :rank], s[:rank], validation, trace_per_feature))
++    cross = prepared[0][0].T @ prepared[1][0]
++    scores = []
++    for penalty in penalties:
++        factors, projections = [], []
++        for (_, s, validation, trace), alpha in zip(prepared, penalty, strict=True):
++            lam_n = alpha * trace
++            if not np.isfinite(lam_n):
++                raise ValueError("The covariance penalty is too large")
++            denominator = np.sqrt(s ** 2 + lam_n)
++            factors.append(s / denominator)
++            projections.append(validation / denominator)
++        left, _, right = svd(factors[0][:, None] * cross * factors[1][None, :],
++                              full_matrices=False)
++        u = projections[0] @ left[:, :1]
++        v = projections[1] @ right.T[:, :1]
++        scores.append(_paired_correlations(u, v)[0])
++    return scores
++
++
 +def select_cancorr_penalty(endog, exog, penalty_grid, cv=5, standardize=False, rng=None):
 +    """Select ridge penalties by K-fold held-out canonical correlation.
 +
@@ -333,8 +608,18 @@ index 98c561ccd..105477080 100644
 +             for j, part in enumerate(parts)]
 +    scores = np.full((len(penalties), cv), np.nan)
 +    failures = []
-+    for i, penalty in enumerate(penalties):
-+        for j, (train, validation) in enumerate(folds):
++    for j, (train, validation) in enumerate(folds):
++        if all(min(penalty) > 0 for penalty in penalties):
++            try:
++                scores[:, j] = _positive_penalty_fold_scores(
++                    x[train], y[train], x[validation], y[validation],
++                    penalties, standardize
++                )
++                continue
++            except ValueError:
++                # Preserve candidate-specific failure handling below.
++                pass
++        for i, penalty in enumerate(penalties):
 +            try:
 +                model = CanCorr(y[train], x[train], penalty=penalty,
 +                                standardize=standardize)
@@ -354,6 +639,85 @@ index 98c561ccd..105477080 100644
 +    model = CanCorr(y, x, penalty=penalties[best], standardize=standardize)
 +    return Bunch(model=model, penalty=penalties[best], penalties=penalties,
 +                 cv_scores=scores, mean_scores=means, folds=folds, failures=failures)
++
++
++class CanCorrRankTestResults:
++    """Ordered canonical rank test results.
++
++    Parameters
++    ----------
++    cancorr : ndarray
++        Ordered ordinary canonical correlations of the inference views.
++    statistic : ndarray
++        Negative log Wilks lambda.
++    pvalues_raw : ndarray
++        Unadjusted plus-one Monte Carlo p-values. The additional count prevents
++        zero permutation p-values.
++    null_distribution : ndarray
++        Reference statistics, with shape (n_resamples, n_components).
++    nobs : int
++        Number of inference observations.
++    test_scope : str
++        Identifies original views or an independently trained projected subspace.
++
++    Attributes
++    ----------
++    cancorr, statistic, pvalues_raw, null_distribution : ndarray
++        See Parameters.
++    pvalues : ndarray
++        Closure-adjusted p-values, the cumulative maximum of pvalues_raw.
++    nobs : int
++        Number of inference observations.
++    test_scope : str
++        See Parameters.
++    n_resamples : int
++        Number of random reference draws.
++    stats : DataFrame
++        Correlations, observed statistics, and both sets of p-values.
++        One-based row k tests rank <= k-1.
++    """
++
++    def __init__(self, cancorr, statistic, pvalues_raw, null_distribution,
++                 nobs, test_scope):
++        self.cancorr = cancorr
++        self.statistic = statistic
++        self.pvalues_raw = pvalues_raw
++        self.pvalues = np.maximum.accumulate(pvalues_raw)
++        self.null_distribution = null_distribution
++        self.nobs = nobs
++        self.n_resamples = len(null_distribution)
++        self.test_scope = test_scope
++        self.stats = pd.DataFrame({
++            "Canonical Correlation": cancorr,
++            "Statistic": statistic,
++            "p-value (raw)": pvalues_raw,
++            "p-value (closed)": self.pvalues,
++        }, index=pd.Index(np.arange(1, len(cancorr) + 1), name="k"))
++
++    def summary(self):
++        """Return a summary table of the ordered rank hypotheses.
++
++        Returns
++        -------
++        Summary
++            Table including raw and closure-adjusted Monte Carlo p-values.
++        """
++        summ = summary2.Summary()
++        summ.add_title("Canonical rank permutation tests")
++        summ.add_dict({"Inference observations": self.nobs,
++                       "Reference draws": self.n_resamples,
++                       "Scope": self.test_scope})
++        summ.add_df(self.stats)
++        summ.add_text("H_k: rank <= k-1.")
++        if len(self.cancorr) > 1:
++            summ.add_text(
++                "Later-root permutation p-values have no general finite-sample "
++                "level guarantee; no universal safe sample-size cutoff is known."
++            )
++        return summ
++
++    def __str__(self):
++        return str(self.summary())
 +
 +
  class CanCorrTestResults:
@@ -932,10 +1296,10 @@ index 000000000..df0f48855
 +1.4877421167172518,0.14213578133200067,0.73629778902594545,0.034841554179623702,1.6869239102976064,0.81030955771148694,1.6789948834870008,2.7016878325434277,0.11126822357318322,1.3980846530983029,-0.70283275277589785,0.20288160151822998,1.538932572093116,-1.7708645416371607,0.056777676041141256,0.70619283230282992,0.90909356256034468,0.46901117343269388,0.62694179302711395,-0.43005569995753279,-2.2055580850156247,-1.1824276430047247,1.2406204256047153,-0.14205107274203899,-1.3237616502311429,1.2268544454327719,-1.0772147801169194,-0.68987389331318327,-0.85522698065167357,0.2828017083331027,-0.68703539785774259
 diff --git a/statsmodels/multivariate/tests/test_cancorr_cv.py b/statsmodels/multivariate/tests/test_cancorr_cv.py
 new file mode 100644
-index 000000000..f24053239
+index 000000000..15eb6d13d
 --- /dev/null
 +++ b/statsmodels/multivariate/tests/test_cancorr_cv.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,106 @@
 +import numpy as np
 +from numpy.testing import assert_allclose, assert_array_equal
 +import pytest
@@ -1025,6 +1389,23 @@ index 000000000..f24053239
 +    x = np.random.default_rng(1).normal(size=(20, 3))
 +    with pytest.raises(ValueError):
 +        select(x, x, grid, cv=cv, rng=1)
++
++
++@pytest.mark.parametrize("standardize", [True, False])
++def test_positive_grid_wide_collinear_matches_full_fold_refits(standardize):
++    rng = np.random.default_rng(515)
++    x, y = rng.normal(size=(30, 45)), rng.normal(size=(30, 35))
++    x[:, -1], y[:, -1] = 4., y[:, 0]
++    grid = [(a, b) for a in (.01, 1, 10) for b in (.01, 1, 10)]
++    result = select(y, x, grid, cv=3, standardize=standardize, rng=5)
++    manual = np.empty((len(grid), 3))
++    for i, penalty in enumerate(grid):
++        for j, (train, validation) in enumerate(result.folds):
++            fit = CanCorr(y[train], x[train], penalty=penalty,
++                          standardize=standardize)
++            manual[i, j] = correlation(fit, x[validation], y[validation])
++    assert_allclose(result.cv_scores, manual, atol=1e-12, rtol=1e-12)
++    assert result.penalty == grid[np.argmax(manual.mean(1))]
 diff --git a/statsmodels/multivariate/tests/test_cancorr_ridge.py b/statsmodels/multivariate/tests/test_cancorr_ridge.py
 new file mode 100644
 index 000000000..28e69cf60
@@ -1130,3 +1511,610 @@ index 000000000..28e69cf60
 +    x, y = paired_data()
 +    with pytest.raises(ValueError):
 +        CanCorr(y, x, penalty=penalty)
+diff --git a/statsmodels/multivariate/tests/results/cancorr_permutation.json b/statsmodels/multivariate/tests/results/cancorr_permutation.json
+new file mode 100644
+index 000000000..8aa3225c9
+--- /dev/null
++++ b/statsmodels/multivariate/tests/results/cancorr_permutation.json
+@@ -0,0 +1,426 @@
++{
++  "reference": "base R cancor; R version 4.6.2 (2026-10-29)",
++  "description": "Full orthogonal canonical score bases; fixed zero-based row permutations; plus-one p-values; no nuisance covariates.",
++  "cases": [
++    {
++      "x": [
++        [0.038102831879019791, 2.5961736450752344, 1.601447010018213, -0.058219957987480635],
++        [-1.5215409548857501, 4.4783994321634726, 2.1449175869856827, 1.2932409331075707],
++        [1.6062856010275708, -1.2374292136427441, -0.40387476084832052, 2.4792464388274595],
++        [-0.10177548164525213, 2.2577943264510187, 0.74145064761084445, 0.32390351140335022],
++        [0.90778892741402994, 1.9686214285431223, -4.7038985886971876, 0.31491953270440765],
++        [1.0600130797595229, -1.8263456862333907, -2.668337487670132, 1.0282949143833051],
++        [-0.92791061889915538, 0.078619093164746412, -1.5733976886744747, -3.9935202571657085],
++        [0.87386482847521985, -5.2710976434220935, -6.9782490036428504, 4.7520927917922551],
++        [0.014426616911883482, 0.79713889498250246, 4.2370802491768558, 0.63616819185583073],
++        [1.3403014729758476, 3.3749041789935994, 6.9849983706299152, -3.0257337502012542],
++        [1.3619733016374442, -0.27858473073352724, -1.5738575836285835, 3.5286729934107726],
++        [-0.41815463687623505, 1.6509386063391283, 1.226795979406752, -0.80411879606568648],
++        [-1.2129508420276049, -1.5436820916676572, -0.054103761211353379, 4.9912390882545843],
++        [1.9490556688380027, 0.62665910242858125, 1.0999497598230059, 3.4566779285290061],
++        [-1.8744031914473935, 0.40589438610565587, 3.7205721919307182, -0.69222909913836306],
++        [0.076645564087637313, -0.22449009316730814, -5.3389672639127443, 1.4627994211638013],
++        [-0.83310677868882899, -0.94399308967862694, -1.0858252063484719, -8.7443327304721432],
++        [0.40984092673044847, -1.2976219274190144, -1.4667574142858126, 3.3075663804422679],
++        [-0.97117252083603345, 1.5224104968444998, -0.9802577907605099, -0.20200725632669481],
++        [-1.2071775025525082, -1.2850114598940932, 0.18714912838796588, 0.29791285848191446],
++        [-1.3842144689617524, 2.0012909876664002, -3.3146798101276893, -2.5142972072591334],
++        [0.19986697633662837, -0.098493048611731721, -1.0575906982584549, -10.010505027068614],
++        [0.1897338152262, 2.0967367315167267, -1.6656249830834171, 5.0468627911999979],
++        [-1.1005159199837373, -0.34636855199278804, -2.6716680760986775, 1.439408786308167]
++      ],
++      "y": [
++        [-0.15250044143484609, 2.0425038112844343],
++        [-0.44185375340743327, 2.6491152635340538],
++        [-0.60789423717551583, 0.79496140961849693],
++        [0.73467738819584816, 2.5627882261926143],
++        [0.55858437973440744, 1.9416011966915883],
++        [0.39678874211380921, -0.93573846514748527],
++        [0.79223558986514298, -0.9003327451848937],
++        [-1.7247792384977847, -2.6781971706293421],
++        [-0.53802304312964622, -0.66855025202858143],
++        [0.33275962796653702, 2.9128953250090088],
++        [2.1233767485352892, -0.40058213311922952],
++        [-0.50176908497268735, 0.44041860021187962],
++        [0.079745769196966076, 0.10780505442144217],
++        [0.90618504156035695, 2.3954728164793835],
++        [-1.1002194176952014, 0.22312192511929008],
++        [0.033121095639439442, 0.64441208315135212],
++        [-0.99425987618435707, 0.0043317606810677756],
++        [-0.74078361726158259, -0.7241476336827275],
++        [1.0410448997214299, -0.037819822093782429],
++        [-1.6014159346189656, -2.0689836099977885],
++        [0.28497453753124669, 2.0485926482614998],
++        [-0.35970508447329613, -0.59273937059729953],
++        [-0.11347469148353351, 1.8956342625960256],
++        [-0.48531351965612007, -1.2183717522847992]
++      ],
++      "permutations": [
++        [23, 16, 15, 3, 21, 6, 0, 13, 19, 22, 12, 14, 11, 4, 5, 18, 9, 8, 17, 20, 10, 2, 7, 1],
++        [20, 21, 16, 22, 0, 23, 6, 10, 12, 7, 9, 13, 18, 3, 2, 15, 11, 4, 14, 5, 8, 1, 19, 17],
++        [4, 20, 1, 16, 13, 17, 21, 2, 18, 12, 10, 0, 7, 11, 9, 22, 15, 19, 5, 23, 14, 6, 3, 8],
++        [2, 17, 23, 14, 3, 16, 21, 18, 19, 20, 0, 4, 22, 9, 8, 7, 13, 15, 1, 10, 5, 12, 6, 11],
++        [2, 7, 23, 16, 13, 1, 19, 22, 6, 20, 9, 8, 3, 21, 4, 18, 0, 10, 12, 14, 11, 17, 15, 5],
++        [15, 17, 6, 21, 8, 16, 4, 7, 2, 5, 10, 1, 22, 14, 18, 20, 23, 13, 0, 19, 9, 11, 3, 12],
++        [11, 13, 7, 21, 12, 3, 9, 8, 2, 1, 15, 10, 5, 22, 18, 14, 20, 23, 6, 0, 16, 4, 17, 19],
++        [5, 4, 11, 3, 0, 2, 13, 22, 9, 16, 15, 17, 18, 20, 8, 23, 6, 21, 12, 14, 1, 10, 19, 7],
++        [10, 2, 7, 20, 15, 13, 14, 0, 9, 23, 22, 1, 19, 5, 17, 16, 3, 6, 4, 11, 12, 18, 21, 8],
++        [5, 12, 10, 6, 14, 7, 15, 19, 20, 22, 3, 0, 23, 11, 9, 4, 16, 1, 2, 21, 17, 8, 13, 18],
++        [0, 20, 17, 23, 15, 9, 2, 12, 22, 10, 14, 21, 5, 4, 18, 8, 13, 1, 19, 16, 3, 6, 7, 11],
++        [10, 5, 21, 7, 2, 23, 19, 17, 0, 12, 1, 22, 8, 3, 16, 18, 15, 14, 6, 4, 20, 13, 11, 9],
++        [21, 2, 15, 5, 10, 6, 23, 20, 4, 1, 17, 18, 13, 0, 11, 9, 3, 16, 19, 7, 14, 12, 8, 22],
++        [9, 7, 14, 19, 16, 13, 17, 11, 3, 0, 22, 21, 10, 8, 6, 2, 4, 1, 20, 12, 5, 23, 15, 18],
++        [19, 20, 7, 3, 21, 14, 12, 9, 15, 1, 11, 23, 4, 17, 6, 13, 8, 0, 16, 2, 10, 18, 5, 22],
++        [0, 17, 14, 23, 8, 5, 15, 10, 22, 20, 2, 18, 11, 1, 19, 4, 6, 7, 9, 21, 3, 13, 16, 12],
++        [14, 18, 12, 1, 16, 21, 13, 4, 17, 9, 5, 20, 10, 8, 0, 7, 6, 2, 23, 22, 19, 11, 3, 15],
++        [22, 7, 5, 11, 20, 2, 16, 9, 3, 4, 17, 14, 13, 10, 23, 19, 1, 0, 12, 6, 15, 21, 18, 8],
++        [22, 15, 23, 13, 17, 6, 2, 4, 16, 5, 8, 0, 10, 12, 9, 3, 19, 20, 11, 18, 7, 14, 1, 21],
++        [5, 11, 2, 23, 12, 15, 17, 20, 16, 1, 10, 3, 13, 9, 19, 4, 7, 14, 22, 0, 8, 6, 21, 18],
++        [8, 19, 16, 2, 23, 1, 3, 0, 5, 14, 13, 21, 18, 20, 10, 22, 11, 9, 17, 15, 12, 7, 4, 6],
++        [14, 21, 17, 0, 11, 18, 22, 4, 12, 2, 10, 16, 15, 19, 3, 20, 5, 13, 1, 8, 23, 6, 7, 9],
++        [13, 12, 19, 20, 22, 0, 23, 1, 18, 4, 16, 10, 17, 21, 14, 2, 7, 15, 5, 11, 9, 6, 3, 8],
++        [3, 12, 6, 8, 10, 1, 20, 0, 11, 13, 18, 16, 2, 7, 19, 22, 14, 21, 15, 5, 23, 17, 4, 9],
++        [17, 20, 3, 2, 14, 11, 7, 19, 22, 0, 6, 23, 15, 16, 13, 12, 5, 18, 21, 4, 1, 9, 10, 8],
++        [3, 14, 0, 4, 20, 6, 23, 19, 22, 7, 15, 13, 2, 9, 8, 16, 5, 12, 10, 21, 11, 18, 17, 1],
++        [6, 13, 4, 5, 14, 7, 21, 12, 15, 2, 9, 20, 16, 8, 19, 11, 10, 22, 3, 0, 1, 17, 23, 18],
++        [18, 13, 5, 21, 9, 10, 12, 15, 0, 14, 22, 6, 7, 2, 4, 20, 3, 1, 23, 8, 19, 17, 16, 11],
++        [20, 18, 15, 5, 4, 21, 2, 17, 8, 10, 16, 3, 9, 12, 19, 22, 7, 14, 1, 6, 23, 13, 0, 11],
++        [10, 5, 18, 2, 12, 7, 22, 16, 17, 19, 21, 6, 15, 13, 14, 3, 0, 1, 9, 4, 11, 20, 23, 8],
++        [4, 11, 17, 12, 9, 22, 19, 5, 15, 8, 0, 21, 16, 2, 3, 6, 18, 1, 10, 23, 13, 20, 14, 7],
++        [21, 3, 16, 1, 22, 7, 8, 0, 9, 6, 2, 11, 4, 20, 10, 17, 23, 12, 13, 19, 18, 14, 5, 15],
++        [12, 3, 23, 20, 6, 8, 11, 21, 9, 16, 7, 0, 17, 19, 2, 5, 14, 18, 1, 10, 22, 15, 13, 4],
++        [16, 0, 7, 22, 4, 21, 1, 20, 12, 2, 3, 15, 19, 14, 9, 5, 8, 23, 13, 18, 6, 11, 10, 17],
++        [16, 11, 13, 17, 21, 22, 20, 15, 19, 2, 6, 5, 4, 10, 3, 12, 1, 23, 18, 8, 0, 14, 9, 7],
++        [0, 13, 6, 3, 20, 18, 5, 9, 11, 15, 7, 12, 21, 22, 14, 16, 23, 1, 2, 17, 8, 4, 10, 19],
++        [22, 12, 7, 13, 0, 4, 1, 18, 11, 19, 3, 21, 20, 15, 8, 10, 5, 14, 16, 17, 9, 6, 23, 2],
++        [20, 13, 17, 16, 8, 15, 14, 2, 5, 1, 22, 12, 18, 4, 11, 6, 0, 23, 10, 9, 21, 3, 7, 19],
++        [3, 22, 6, 16, 20, 1, 7, 10, 2, 5, 15, 19, 4, 0, 14, 9, 12, 8, 17, 21, 13, 18, 23, 11]
++      ],
++      "roots": [0.89288123241336637, 0.33702559661966058],
++      "statistic": [1.7162884068485909, 0.12057145405798081],
++      "null_distribution": [
++        [0.28591120999690522, 0.12626079130971121],
++        [0.32749028622835541, 0.20510902091781039],
++        [0.37643048879694396, 0.20839080562547815],
++        [0.28230495704818648, 0.20262479455232271],
++        [0.75415461592431121, 0.37138993773976414],
++        [0.37810491895558995, 0.048415757450936389],
++        [0.06809023516734071, 0.036236570155926406],
++        [0.35668341147182575, 0.13123388168854699],
++        [0.44994603008320488, 0.043880606897548233],
++        [0.278644851306738, 0.10551780916831252],
++        [0.57816345982355877, 0.21297414463161934],
++        [0.4025963657078408, 0.28719914788293632],
++        [0.40256343876187972, 0.044022241047331372],
++        [0.31760811260419253, 0.068973355306170575],
++        [0.1972037004121808, 0.052627754359216745],
++        [0.56714361455462947, 0.1892302892718517],
++        [0.98683635413174076, 0.18326242651559888],
++        [0.87359830679991557, 0.060571340021340736],
++        [0.72402317373650205, 0.19059165305072165],
++        [0.35428357056762294, 0.15874213173346161],
++        [0.30748656578766964, 0.079310891005031955],
++        [0.49662357571148569, 0.1656828165317292],
++        [0.50614066519314571, 0.30087035859930855],
++        [0.43571745651231752, 0.14153081627706776],
++        [0.33249245439463199, 0.14161525599095873],
++        [0.35244211762524036, 0.24545746234858742],
++        [0.46348738566405956, 0.32511403732906752],
++        [0.44428053969634035, 0.15229500345886818],
++        [0.43001926224312448, 0.23872098400868585],
++        [0.41767454786268038, 0.1539865672510988],
++        [0.44521629414204311, 0.023849205460381644],
++        [0.52813451773606224, 0.2610974618417623],
++        [0.26934788992913838, 0.048507930558476943],
++        [0.15592326812853988, 0.011262747200303461],
++        [0.53596090961938736, 0.20909888410365723],
++        [0.52674977331592832, 0.21544721607400616],
++        [0.40663991499753555, 0.14102739319546428],
++        [0.27570951787922571, 0.088517099835834376],
++        [0.22188669786161416, 0.17570877968018564]
++      ],
++      "pvalues_raw": [0.025000000000000001, 0.67500000000000004],
++      "pvalues": [0.025000000000000001, 0.67500000000000004]
++    },
++    {
++      "x": [
++        [0.038102831879019791, 2.5961736450752344, 1.601447010018213],
++        [-0.014554989496870159, -3.0430819097715003, 6.7175991482452089],
++        [0.71497252899522756, 0.64662046655378536, 4.8188568030827126],
++        [-0.61871460682137203, -0.26924984056554702, 1.8594348291205947],
++        [-0.10177548164525213, 2.2577943264510187, 0.74145064761084445],
++        [0.080975877850837555, 1.8155778548280599, 2.9529321428146833],
++        [-1.5679661962323959, 0.15745976635220382, 3.1800392392785684],
++        [-0.91317284311669533, -1.7788916584467547, 0.77122118578747889],
++        [-0.92791061889915538, 0.078619093164746412, -1.5733976886744747],
++        [-0.99838006429142712, 1.7477296569504397, -7.9066464651331403],
++        [-2.3260830012142835, 2.3760463958961275, 0.043279850735650445],
++        [0.39856944749125123, 2.824720166117904, 0.47712614389187302],
++        [1.3403014729758476, 3.3749041789935994, 6.9849983706299152],
++        [-0.75643343755031356, 2.7239466032748885, -0.41787709610029089],
++        [-0.52461919454286121, 1.7643364967053863, -1.2544639106287052],
++        [0.82546930316956413, 0.81786398627116796, -0.60308909704926483],
++        [-1.2129508420276049, -1.5436820916676572, -0.054103761211353379],
++        [1.2478097720636461, 3.8981113376760055, 0.93998865364287187],
++        [0.36664991994100199, 1.7283389642645031, -5.6232095743421802],
++        [0.20294719305282793, 2.4803814612871453, -0.51917182435377229],
++        [0.076645564087637313, -0.22449009316730814, -5.3389672639127443],
++        [0.36569985529095034, -1.666213557377658, -1.4159896345179404],
++        [-0.3619417354494906, -4.3721663652360716, 1.2295227801913455],
++        [-0.64881096370950719, -0.97783827619054176, 2.480674785331701]
++      ],
++      "y": [
++        [-0.42907609269357472, 2.5899576495386198, -0.32675259692016995],
++        [-0.66785118973409596, -3.3417013362416195, -0.64250572994704658],
++        [0.62069065350388219, 0.74160429990669663, -1.3842144689617524],
++        [0.5755667616272675, -1.4789825404848576, -0.62857430181478335],
++        [0.5903605526396809, 1.5006768597162714, -0.35253023275281831],
++        [-2.0909251590910389, 1.4849310769610931, 1.0483683657583633],
++        [-1.4644960921634691, 0.90154767537682345, -1.1005159199837373],
++        [-1.0768663135557621, -2.4097320392139627, 0.35985219657704176],
++        [-1.2356194222838488, -0.0095884102863594833, -0.42460906690867783],
++        [-0.27878415969941989, -0.40028301448562986, 1.1792761788601465],
++        [-0.57625670965654885, 1.9782724189334813, -0.37981326242263497],
++        [1.0953152202055252, 2.2229249820346819, 0.024699591288031179],
++        [2.8124198621559153, 2.0875304424578038, -1.1948786068984978],
++        [0.84034098934834667, 0.97372579875405096, -1.2308754635898982],
++        [-1.1083063090023308, 1.2260217471516475, 1.3619097136995282],
++        [0.044689567058978308, 0.23908155722591473, -0.58979203316263951],
++        [0.079745769196966076, 0.10780505442144217, -0.38858018022816093],
++        [2.9004028749013648, 3.0462644879444012, 0.50131681227954905],
++        [0.59768952063782055, 2.0983937301096294, -0.30559719103533439],
++        [1.5329035651518812, 1.069987393000801, 0.061235437491448039],
++        [1.3203556326732708, -0.94630480962494679, -0.62010714110864218],
++        [-0.92114513560713229, -0.34139451220205752, 1.0629532975835456],
++        [-1.5515249748698356, -3.7528533057701732, -0.64666232692259884],
++        [-0.21385582749735565, -0.63486033971355149, -0.64575898989472658]
++      ],
++      "permutations": [
++        [23, 16, 15, 3, 21, 6, 0, 13, 19, 22, 12, 14, 11, 4, 5, 18, 9, 8, 17, 20, 10, 2, 7, 1],
++        [20, 21, 16, 22, 0, 23, 6, 10, 12, 7, 9, 13, 18, 3, 2, 15, 11, 4, 14, 5, 8, 1, 19, 17],
++        [4, 20, 1, 16, 13, 17, 21, 2, 18, 12, 10, 0, 7, 11, 9, 22, 15, 19, 5, 23, 14, 6, 3, 8],
++        [2, 17, 23, 14, 3, 16, 21, 18, 19, 20, 0, 4, 22, 9, 8, 7, 13, 15, 1, 10, 5, 12, 6, 11],
++        [2, 7, 23, 16, 13, 1, 19, 22, 6, 20, 9, 8, 3, 21, 4, 18, 0, 10, 12, 14, 11, 17, 15, 5],
++        [15, 17, 6, 21, 8, 16, 4, 7, 2, 5, 10, 1, 22, 14, 18, 20, 23, 13, 0, 19, 9, 11, 3, 12],
++        [11, 13, 7, 21, 12, 3, 9, 8, 2, 1, 15, 10, 5, 22, 18, 14, 20, 23, 6, 0, 16, 4, 17, 19],
++        [5, 4, 11, 3, 0, 2, 13, 22, 9, 16, 15, 17, 18, 20, 8, 23, 6, 21, 12, 14, 1, 10, 19, 7],
++        [10, 2, 7, 20, 15, 13, 14, 0, 9, 23, 22, 1, 19, 5, 17, 16, 3, 6, 4, 11, 12, 18, 21, 8],
++        [5, 12, 10, 6, 14, 7, 15, 19, 20, 22, 3, 0, 23, 11, 9, 4, 16, 1, 2, 21, 17, 8, 13, 18],
++        [0, 20, 17, 23, 15, 9, 2, 12, 22, 10, 14, 21, 5, 4, 18, 8, 13, 1, 19, 16, 3, 6, 7, 11],
++        [10, 5, 21, 7, 2, 23, 19, 17, 0, 12, 1, 22, 8, 3, 16, 18, 15, 14, 6, 4, 20, 13, 11, 9],
++        [21, 2, 15, 5, 10, 6, 23, 20, 4, 1, 17, 18, 13, 0, 11, 9, 3, 16, 19, 7, 14, 12, 8, 22],
++        [9, 7, 14, 19, 16, 13, 17, 11, 3, 0, 22, 21, 10, 8, 6, 2, 4, 1, 20, 12, 5, 23, 15, 18],
++        [19, 20, 7, 3, 21, 14, 12, 9, 15, 1, 11, 23, 4, 17, 6, 13, 8, 0, 16, 2, 10, 18, 5, 22],
++        [0, 17, 14, 23, 8, 5, 15, 10, 22, 20, 2, 18, 11, 1, 19, 4, 6, 7, 9, 21, 3, 13, 16, 12],
++        [14, 18, 12, 1, 16, 21, 13, 4, 17, 9, 5, 20, 10, 8, 0, 7, 6, 2, 23, 22, 19, 11, 3, 15],
++        [22, 7, 5, 11, 20, 2, 16, 9, 3, 4, 17, 14, 13, 10, 23, 19, 1, 0, 12, 6, 15, 21, 18, 8],
++        [22, 15, 23, 13, 17, 6, 2, 4, 16, 5, 8, 0, 10, 12, 9, 3, 19, 20, 11, 18, 7, 14, 1, 21],
++        [5, 11, 2, 23, 12, 15, 17, 20, 16, 1, 10, 3, 13, 9, 19, 4, 7, 14, 22, 0, 8, 6, 21, 18],
++        [8, 19, 16, 2, 23, 1, 3, 0, 5, 14, 13, 21, 18, 20, 10, 22, 11, 9, 17, 15, 12, 7, 4, 6],
++        [14, 21, 17, 0, 11, 18, 22, 4, 12, 2, 10, 16, 15, 19, 3, 20, 5, 13, 1, 8, 23, 6, 7, 9],
++        [13, 12, 19, 20, 22, 0, 23, 1, 18, 4, 16, 10, 17, 21, 14, 2, 7, 15, 5, 11, 9, 6, 3, 8],
++        [3, 12, 6, 8, 10, 1, 20, 0, 11, 13, 18, 16, 2, 7, 19, 22, 14, 21, 15, 5, 23, 17, 4, 9],
++        [17, 20, 3, 2, 14, 11, 7, 19, 22, 0, 6, 23, 15, 16, 13, 12, 5, 18, 21, 4, 1, 9, 10, 8],
++        [3, 14, 0, 4, 20, 6, 23, 19, 22, 7, 15, 13, 2, 9, 8, 16, 5, 12, 10, 21, 11, 18, 17, 1],
++        [6, 13, 4, 5, 14, 7, 21, 12, 15, 2, 9, 20, 16, 8, 19, 11, 10, 22, 3, 0, 1, 17, 23, 18],
++        [18, 13, 5, 21, 9, 10, 12, 15, 0, 14, 22, 6, 7, 2, 4, 20, 3, 1, 23, 8, 19, 17, 16, 11],
++        [20, 18, 15, 5, 4, 21, 2, 17, 8, 10, 16, 3, 9, 12, 19, 22, 7, 14, 1, 6, 23, 13, 0, 11],
++        [10, 5, 18, 2, 12, 7, 22, 16, 17, 19, 21, 6, 15, 13, 14, 3, 0, 1, 9, 4, 11, 20, 23, 8],
++        [4, 11, 17, 12, 9, 22, 19, 5, 15, 8, 0, 21, 16, 2, 3, 6, 18, 1, 10, 23, 13, 20, 14, 7],
++        [21, 3, 16, 1, 22, 7, 8, 0, 9, 6, 2, 11, 4, 20, 10, 17, 23, 12, 13, 19, 18, 14, 5, 15],
++        [12, 3, 23, 20, 6, 8, 11, 21, 9, 16, 7, 0, 17, 19, 2, 5, 14, 18, 1, 10, 22, 15, 13, 4],
++        [16, 0, 7, 22, 4, 21, 1, 20, 12, 2, 3, 15, 19, 14, 9, 5, 8, 23, 13, 18, 6, 11, 10, 17],
++        [16, 11, 13, 17, 21, 22, 20, 15, 19, 2, 6, 5, 4, 10, 3, 12, 1, 23, 18, 8, 0, 14, 9, 7],
++        [0, 13, 6, 3, 20, 18, 5, 9, 11, 15, 7, 12, 21, 22, 14, 16, 23, 1, 2, 17, 8, 4, 10, 19],
++        [22, 12, 7, 13, 0, 4, 1, 18, 11, 19, 3, 21, 20, 15, 8, 10, 5, 14, 16, 17, 9, 6, 23, 2],
++        [20, 13, 17, 16, 8, 15, 14, 2, 5, 1, 22, 12, 18, 4, 11, 6, 0, 23, 10, 9, 21, 3, 7, 19],
++        [3, 22, 6, 16, 20, 1, 7, 10, 2, 5, 15, 19, 4, 0, 14, 9, 12, 8, 17, 21, 13, 18, 23, 11]
++      ],
++      "roots": [0.93835443703251553, 0.57217775126451564, 0.38766936307761068],
++      "statistic": [2.683957617196528, 0.55944297869661064, 0.16285726327795913],
++      "null_distribution": [
++        [0.54102081979038708, 0.20490134660634912, 0.061866838085576428],
++        [0.28685045456641922, 0.18412477916438644, 0.085986142330926094],
++        [0.46467775523787713, 0.034631467250246954, 0.0010346417900771456],
++        [0.21914451108459856, 0.01565526902466589, 0.00040722388857429299],
++        [0.38567272375951933, 0.086733181007476928, 0.025546827406784156],
++        [0.12319094572507482, 0.055434933761941765, 0.00022146976112004607],
++        [0.25954446434774081, 0.075010380102858071, 4.3122213847741166e-06],
++        [0.52811249622395129, 0.099719577289505937, 0.00032886211977616834],
++        [0.46181996349313142, 0.21455414130665068, 0.038400997958831812],
++        [0.62033243136217753, 0.2002612286846189, 0.081345412803275993],
++        [0.43519620236319551, 0.31383443081313084, 0.2094080516403998],
++        [0.56913514476239246, 0.20765199007606921, 0.046556004622755338],
++        [0.16340407494357501, 0.081564297153690624, 0.067736101932876727],
++        [0.40932636014893359, 0.27491704389503691, 0.0018857172252666474],
++        [0.26138703223262849, 0.082457970304195036, 0.0031399727088596884],
++        [0.26047222012858617, 0.14491163313264677, 0.031617249860887597],
++        [0.26227959874209705, 0.15620631995912518, 0.0065822478910194469],
++        [0.49160104946066041, 0.13909713577021374, 0.057293881145358133],
++        [0.62156138431973107, 0.24761592390713522, 0.064680700951126324],
++        [0.31251480287054828, 0.036677149528257208, 0.033728739999273755],
++        [0.8531731205425942, 0.29706255447012658, 0.0005101518833660868],
++        [0.15615991658985243, 0.092018376321646431, 0.0033722149519361515],
++        [0.34694489219049218, 0.22967443183879824, 0.00084348918984913392],
++        [0.40438660976402108, 0.098392837030770647, 0.0051622840804755894],
++        [0.53207201839755924, 0.13341517685007473, 0.072233271451320968],
++        [0.37467391548002349, 0.10429744530914135, 0.046259813927076218],
++        [0.69345043033321407, 0.33027005523690289, 0.018597483852584296],
++        [0.33104613371148017, 0.083409971289327214, 0.031924690011781658],
++        [0.59632251543881054, 0.36460501260943856, 0.012314839565288649],
++        [0.20192118009329324, 0.12227511978537405, 0.051082687112619665],
++        [0.59179853501196089, 0.070252602785438711, 0.017405999835862693],
++        [0.62744799668957341, 0.46093447466958615, 0.034870914918348393],
++        [0.24429205710691074, 0.090958937754935784, 0.0010406883238105755],
++        [0.29343594684043522, 0.1994552253337627, 0.0033845067574377928],
++        [0.69497651393291182, 0.1587232007468134, 0.023455524100979449],
++        [1.4009962491211954, 0.083082225256576159, 0.017003481752545027],
++        [0.79975444178527788, 0.20818679818986019, 0.00038993129842406697],
++        [0.26109295313160386, 0.13096795028896799, 0.10362274244294313],
++        [0.30087177268423754, 0.11606652982661059, 0.017037785356866952]
++      ],
++      "pvalues_raw": [0.025000000000000001, 0.025000000000000001, 0.050000000000000003],
++      "pvalues": [0.025000000000000001, 0.025000000000000001, 0.050000000000000003]
++    },
++    {
++      "x": [
++        [-1.1456442261591007, 2.5615494957724851],
++        [0.32585084287883587, -2.7107434750085959],
++        [-1.551219157850426, 0.54365643183227641],
++        [-0.058511242214325437, 0.83978167566088602],
++        [-0.68693048706148874, -1.839982818239797],
++        [-0.32397109832222482, -1.6742028894459999],
++        [1.3122444903159773, -3.02094808148289],
++        [1.001335006072382, -0.86618644782479326],
++        [1.4986081897225245, 3.8901084904100784],
++        [0.77054166973813965, 1.0597859138451653],
++        [-1.598449258792793, 2.4943130504847986],
++        [-0.17457127938308767, 1.6309457406983974],
++        [0.21633620945294946, 0.95224221985787094],
++        [0.27508367442915421, 4.1073787162587578],
++        [1.8220084918335586, -1.6013773882270781],
++        [-0.23419267404888688, 2.5550042992970243],
++        [0.82969161334997454, 2.2209957000076757],
++        [-1.2984410460413127, 1.7723852009219221],
++        [1.5826899528627678, 3.2425425999127815],
++        [-1.7780467377063438, -1.1294316137995382],
++        [0.86582282079173767, -2.1630402726276716],
++        [0.56641752731777739, -0.3543451536156853],
++        [0.93683705094001457, -0.7991922165289761],
++        [0.05858168199445013, 0.56013357021984644]
++      ],
++      "y": [
++        [0.54536021198192941, 2.1953447871416403, 0.31636526232250334, 0.66057162761155253, 0.57209392930919589],
++        [-2.2786450449281834, -1.6119204795139133, -0.53746110802004954, 1.1938538611745291, -0.011907556194911869],
++        [-2.3796494125225571, -0.2814964997656334, 1.1468966779109409, -1.0439940765494287, 1.6744241186207238],
++        [-0.5589923698601158, -1.196908497305083, -2.0029585468569926, -1.0182355615843077, 2.263420945856681],
++        [-0.91528112529304595, -1.2258312906504611, -1.0132922903361248, -0.83385176417305928, -1.6238800106394506],
++        [-0.38372797815692461, -1.6185860055656942, -3.8664099891739618, 1.4285294139661433, 0.76306364326075415],
++        [0.58538330169711683, -2.9818146047802943, 0.58100686961385206, 0.35301855606955812, -0.34392433087573182],
++        [0.98808251494073529, -0.64467608397934817, 0.073496752594030143, -1.0321249514854161, -0.98885182807057159],
++        [2.3293942125507936, 3.9553236139126233, -0.57053256580219747, -0.85458146302370952, 0.051052709961437397],
++        [1.5664543962873516, 0.85255913626052904, 0.38316969357460584, 0.25003181926109141, 2.304753151496008],
++        [-1.3655697417378079, 1.2887193114166944, 0.20792915739644663, -0.55072105337079669, -0.77558171112144481],
++        [-0.44569539047420725, 0.86473285188976268, 1.7887555580249408, -1.1551086591232851, 0.79459903775397167],
++        [-1.2675569109989997, 1.4569320563280321, -0.65984447054002582, -0.23120619798298739, 0.37807153269751598],
++        [0.68942401913438756, 3.3242307720394715, 1.3462320482319747, 1.514947369462684, 0.47302106554295009],
++        [0.12941308767162607, -2.6067724479868977, 0.86272980209655847, 1.044165417262104, -1.9419946050453931],
++        [0.50776679763997001, 1.1010218248216481, 1.0163179920061629, -0.18115340811709774, 0.016330428326082114],
++        [1.1675503895552215, 2.6495892965645433, 1.2942241142336197, 0.10692890963137136, 0.57445754745558708],
++        [0.72160642026148281, 1.9367257115008101, -0.67253406014599459, 0.77776539569467606, -0.30648266943978925],
++        [0.21728082072945254, 0.75384362750491962, -1.0106818937307236, -0.87484907360642694, 0.26931152716941842],
++        [-0.14702871286545371, -0.46368952787893414, 0.62247349603944724, 0.71404548997091066, 0.15502251159937119],
++        [-0.61962100156812827, -0.45914301101824206, 0.47192377411097203, 1.2184496562262817, -1.3104044338883611],
++        [1.5783126104974963, 1.5209055372348261, -0.12049071883518439, 0.26401289468036887, -0.072646243818449266],
++        [1.4021795102695447, -0.29740006610629593, -0.42845552394927622, -0.039532104135407788, 0.7122075717917028],
++        [0.05820915755166714, -1.645037175050424, -0.19797129912502331, 0.35402084792736777, 0.7679792355702173]
++      ],
++      "permutations": [
++        [20, 12, 22, 14, 16, 5, 4, 0, 18, 21, 10, 11, 23, 3, 6, 1, 19, 7, 9, 17, 15, 8, 2, 13],
++        [5, 18, 2, 12, 4, 9, 17, 22, 1, 20, 23, 11, 6, 15, 16, 10, 0, 8, 14, 7, 13, 19, 3, 21],
++        [11, 22, 3, 20, 8, 9, 12, 18, 17, 7, 2, 15, 14, 5, 13, 19, 10, 6, 1, 23, 0, 4, 21, 16],
++        [21, 5, 8, 15, 4, 7, 10, 9, 20, 22, 1, 14, 17, 12, 3, 18, 6, 0, 16, 19, 23, 11, 2, 13],
++        [18, 9, 13, 19, 14, 2, 7, 23, 17, 15, 16, 12, 5, 22, 10, 0, 4, 6, 20, 1, 21, 8, 11, 3],
++        [17, 16, 21, 12, 15, 13, 10, 3, 14, 4, 23, 11, 2, 18, 20, 22, 5, 1, 9, 19, 6, 8, 0, 7],
++        [16, 18, 9, 12, 14, 21, 22, 17, 10, 1, 23, 6, 19, 7, 5, 0, 8, 20, 3, 15, 2, 4, 11, 13],
++        [13, 22, 2, 9, 21, 3, 16, 14, 10, 17, 5, 19, 15, 20, 8, 18, 12, 4, 1, 23, 0, 7, 11, 6],
++        [22, 13, 20, 8, 4, 21, 19, 16, 17, 18, 14, 11, 2, 15, 5, 6, 23, 0, 7, 9, 3, 12, 10, 1],
++        [1, 2, 15, 13, 7, 23, 11, 22, 6, 3, 12, 20, 18, 17, 0, 10, 8, 4, 14, 16, 19, 21, 9, 5],
++        [17, 22, 10, 4, 20, 13, 21, 9, 15, 8, 2, 14, 5, 7, 12, 11, 19, 23, 0, 3, 18, 1, 16, 6],
++        [9, 5, 1, 15, 13, 16, 19, 6, 18, 14, 17, 23, 0, 2, 10, 4, 20, 11, 12, 21, 7, 3, 8, 22],
++        [5, 22, 19, 16, 6, 17, 14, 0, 10, 1, 20, 21, 23, 12, 8, 18, 9, 4, 7, 13, 15, 3, 2, 11],
++        [3, 6, 16, 18, 10, 12, 15, 17, 20, 4, 0, 22, 21, 8, 14, 13, 19, 5, 2, 9, 11, 23, 7, 1],
++        [5, 16, 18, 10, 13, 1, 12, 17, 15, 21, 8, 9, 0, 7, 19, 2, 14, 3, 20, 22, 6, 4, 23, 11],
++        [22, 13, 15, 14, 8, 6, 3, 11, 7, 0, 23, 5, 21, 17, 10, 20, 12, 9, 2, 4, 1, 18, 19, 16],
++        [10, 23, 11, 9, 8, 2, 4, 18, 6, 16, 21, 0, 13, 19, 3, 17, 15, 12, 1, 5, 20, 22, 7, 14],
++        [18, 1, 6, 20, 7, 23, 10, 21, 12, 2, 19, 14, 13, 16, 3, 17, 22, 11, 0, 4, 15, 9, 5, 8],
++        [7, 0, 22, 6, 5, 4, 16, 21, 3, 13, 19, 12, 18, 8, 2, 17, 23, 20, 11, 9, 15, 10, 14, 1],
++        [10, 17, 2, 21, 18, 15, 20, 11, 19, 5, 0, 23, 14, 8, 22, 7, 9, 13, 3, 6, 1, 4, 12, 16],
++        [22, 23, 21, 6, 9, 8, 19, 1, 20, 18, 4, 10, 5, 7, 17, 12, 3, 15, 13, 11, 16, 2, 0, 14],
++        [21, 13, 9, 11, 15, 20, 0, 18, 16, 1, 19, 2, 5, 17, 23, 12, 7, 6, 4, 10, 14, 3, 22, 8],
++        [6, 21, 22, 15, 16, 9, 18, 20, 3, 23, 0, 2, 1, 11, 12, 17, 4, 19, 5, 10, 14, 8, 7, 13],
++        [14, 11, 13, 15, 5, 18, 1, 23, 4, 7, 22, 12, 2, 8, 9, 17, 21, 20, 6, 10, 19, 3, 16, 0],
++        [7, 8, 18, 0, 23, 10, 16, 21, 6, 22, 4, 20, 12, 5, 3, 19, 15, 9, 14, 1, 13, 17, 2, 11],
++        [2, 23, 21, 16, 18, 15, 8, 7, 6, 22, 1, 17, 0, 4, 14, 19, 20, 13, 3, 9, 5, 10, 11, 12],
++        [2, 1, 19, 5, 15, 7, 8, 20, 17, 4, 6, 0, 10, 21, 9, 3, 22, 16, 14, 23, 18, 11, 12, 13],
++        [13, 0, 5, 23, 1, 18, 7, 2, 17, 19, 21, 8, 6, 12, 3, 9, 4, 11, 10, 15, 20, 16, 22, 14],
++        [6, 23, 13, 9, 21, 18, 2, 4, 11, 0, 17, 16, 19, 1, 8, 7, 20, 22, 3, 10, 15, 12, 5, 14],
++        [22, 0, 18, 19, 11, 8, 14, 21, 12, 3, 13, 10, 20, 4, 2, 6, 15, 9, 17, 1, 23, 5, 7, 16],
++        [21, 0, 14, 23, 18, 3, 10, 8, 16, 19, 9, 13, 6, 15, 2, 20, 17, 11, 4, 22, 12, 5, 7, 1],
++        [5, 8, 2, 7, 16, 22, 6, 14, 9, 12, 15, 1, 19, 23, 3, 0, 17, 21, 11, 4, 18, 13, 10, 20],
++        [9, 19, 12, 3, 20, 5, 11, 17, 18, 22, 13, 16, 7, 14, 0, 8, 4, 6, 15, 21, 1, 23, 10, 2],
++        [11, 16, 19, 14, 15, 1, 22, 20, 2, 4, 0, 3, 9, 7, 8, 6, 18, 21, 12, 5, 23, 17, 13, 10],
++        [15, 11, 8, 23, 10, 1, 14, 20, 18, 22, 0, 9, 17, 16, 2, 21, 4, 12, 7, 13, 3, 6, 19, 5],
++        [9, 20, 13, 12, 17, 8, 21, 3, 11, 18, 2, 22, 5, 16, 6, 23, 15, 4, 14, 1, 7, 19, 0, 10],
++        [15, 10, 17, 18, 21, 8, 1, 16, 13, 7, 11, 5, 20, 4, 9, 6, 3, 0, 23, 22, 14, 12, 2, 19],
++        [13, 4, 15, 12, 3, 17, 19, 20, 7, 14, 11, 1, 18, 6, 16, 9, 0, 21, 2, 10, 5, 8, 23, 22],
++        [2, 18, 3, 1, 10, 20, 6, 17, 11, 4, 12, 15, 21, 13, 22, 14, 19, 9, 7, 8, 16, 5, 0, 23]
++      ],
++      "roots": [0.87883119530886922, 0.58469543912923094],
++      "statistic": [1.8982716560308786, 0.41835090939781217],
++      "null_distribution": [
++        [0.24733681442779254, 0.081857754920367357],
++        [0.6629893454484389, 0.19704901722118617],
++        [0.87334888343819617, 0.15531771980123246],
++        [0.38550732969485713, 0.092490875727638824],
++        [0.27592965651133017, 0.18581365830206503],
++        [0.23813164606072557, 0.091676823454173037],
++        [0.19169149305160432, 0.17484016925879792],
++        [0.40634866861862484, 0.088496944003763775],
++        [0.39573917227180788, 0.1728420872174509],
++        [0.96348725305801408, 0.44753045582428169],
++        [0.37064736683344301, 0.13445612040614924],
++        [0.88595648396900939, 0.34117545956994055],
++        [0.35737688331986828, 0.13289217944925011],
++        [0.30435921541855382, 0.20793382131907781],
++        [0.98941112412377041, 0.26158385846510163],
++        [0.38224524031238494, 0.26660509987853148],
++        [0.56717183754693157, 0.41253922813417088],
++        [0.34598144761413258, 0.023092997160941077],
++        [0.64039662385219764, 0.20297486799554482],
++        [0.29076258283084078, 0.03016673091468132],
++        [0.50382785136599728, 0.37108497540969371],
++        [0.35258057062517451, 0.091945603700240325],
++        [0.38728100191258341, 0.031274258454344249],
++        [0.53465739333697981, 0.12661442508313844],
++        [0.62056038393935908, 0.12639075696896268],
++        [0.77503915880664143, 0.14087152524856736],
++        [0.80647300313662507, 0.2432062956911718],
++        [0.20878602866805379, 0.053455283788349163],
++        [0.24789475886019172, 0.043798082756341658],
++        [0.2284998167135085, 0.017920607343669986],
++        [0.66664968168715388, 0.45391490840243492],
++        [0.50613131599519601, 0.13015103022597396],
++        [0.98989539530152382, 0.031500379493030452],
++        [0.24331719812087069, 0.037191059395492262],
++        [0.80846241911405681, 0.097662133810461099],
++        [0.52893837484043227, 0.19350530755380316],
++        [0.62587425073374159, 0.16356750687826907],
++        [0.25798079929069712, 0.032513305165621932],
++        [0.66412860953900055, 0.21080284731327256]
++      ],
++      "pvalues_raw": [0.025000000000000001, 0.074999999999999997],
++      "pvalues": [0.025000000000000001, 0.074999999999999997]
++    }
++  ]
++}
+diff --git a/statsmodels/multivariate/tests/test_cancorr_permutation.py b/statsmodels/multivariate/tests/test_cancorr_permutation.py
+new file mode 100644
+index 000000000..d33fca661
+--- /dev/null
++++ b/statsmodels/multivariate/tests/test_cancorr_permutation.py
+@@ -0,0 +1,169 @@
++"""Permutation rank inference: external references and inferential safeguards."""
++
++import json
++from pathlib import Path
++
++import numpy as np
++from numpy.testing import assert_allclose, assert_array_equal
++import pytest
++
++from statsmodels.multivariate.cancorr import CanCorr
++from statsmodels.tools.sm_exceptions import HypothesisTestWarning
++
++pytestmark = pytest.mark.filterwarnings(
++    "ignore:Later canonical rank permutation tests:"
++    "statsmodels.tools.sm_exceptions.HypothesisTestWarning"
++)
++
++
++@pytest.mark.parametrize("n", [8, 100])
++def test_later_roots_warn_without_claiming_a_safe_sample_size(n):
++    rng = np.random.default_rng(815)
++    fit = CanCorr(rng.normal(size=(n, 3)), rng.normal(size=(n, 3)))
++    with pytest.warns(HypothesisTestWarning, match=f"n={n}, p=3, q=3"):
++        result = fit.permutation_test(n_components=3, n_resamples=19, rng=87)
++    assert "finite-sample" in result.summary().as_text()
++
++
++def test_first_root_does_not_warn_about_later_permutations():
++    import warnings
++
++    rng = np.random.default_rng(816)
++    fit = CanCorr(rng.normal(size=(8, 3)), rng.normal(size=(8, 3)))
++    with warnings.catch_warnings():
++        warnings.simplefilter("error", HypothesisTestWarning)
++        first = fit.permutation_test(n_components=1, n_resamples=19, rng=87)
++    assert "finite-sample" not in first.summary().as_text()
++
++
++def test_warning_reports_dimensions_after_ridge_projection():
++    rng = np.random.default_rng(817)
++    fit = CanCorr(rng.normal(size=(20, 22)), rng.normal(size=(20, 25)), penalty=1)
++    with pytest.warns(HypothesisTestWarning, match="n=8, p=3, q=3"):
++        fit.permutation_test(exog=rng.normal(size=(8, 25)),
++                             endog=rng.normal(size=(8, 22)), n_components=3,
++                             n_resamples=19, rng=87)
++
++
++def test_base_r_cancor_reference_for_each_tail_and_complement():
++    from statsmodels.multivariate.cancorr import (
++        _permutation_cca_basis,
++        _permutation_cca_distribution,
++    )
++
++    path = Path(__file__).parent / "results" / "cancorr_permutation.json"
++    for case in json.loads(path.read_text())["cases"]:
++        x, y = np.asarray(case["x"]), np.asarray(case["y"])
++        u, v, roots = _permutation_cca_basis(x, y)
++        distribution = _permutation_cca_distribution(
++            u, v, np.asarray(case["permutations"]), len(roots)
++        )
++        assert_allclose(roots, case["roots"], atol=1e-13)
++        assert_allclose(distribution, case["null_distribution"], atol=1e-12)
++        observed = np.asarray(case["statistic"])
++        raw = (1 + (distribution >= observed).sum(0)) / (len(distribution) + 1)
++        assert_allclose(raw, case["pvalues_raw"])
++        assert_allclose(np.maximum.accumulate(raw), case["pvalues"])
++
++
++def test_scalar_matches_explicit_absolute_correlation_permutations():
++    x = np.array([0., 1., 2., 4., 7., 8., 12., 13.])[:, None]
++    y = np.array([4., 2., 1., 8., 3., 9., 7., 6.])[:, None]
++    result = CanCorr(y, x).permutation_test(n_resamples=99, rng=81)
++    rng = np.random.default_rng(81)
++    observed = abs(np.corrcoef(x[:, 0], y[:, 0])[0, 1])
++    permuted = [abs(np.corrcoef(x[rng.permutation(len(x)), 0], y[:, 0])[0, 1])
++                for _ in range(99)]
++    expected = (1 + np.sum(np.asarray(permuted) >= observed)) / 100
++    assert_allclose(result.pvalues, [expected])
++    assert_allclose(result.cancorr, [observed])
++
++
++def test_identity_permutations_remain_ties_for_almost_perfect_links():
++    class IdentityPermutations(np.random.RandomState):
++        def permutation(self, n):
++            return np.arange(n)
++
++    rng = np.random.default_rng(1799716364)
++    x, y = rng.normal(size=(8, 3)), rng.normal(size=(8, 3))
++    y[:, :2] = .99999 * x[:, :2] + np.sqrt(1 - .99999 ** 2) * y[:, :2]
++    result = CanCorr(y, x).permutation_test(
++        n_resamples=9, rng=IdentityPermutations(1))
++    assert_array_equal(result.pvalues_raw, np.ones(3))
++
++
++def test_ridge_requires_independent_data_and_recanonicalizes_scores():
++    rng = np.random.default_rng(12)
++    x, y = rng.normal(size=(70, 40)), rng.normal(size=(70, 35))
++    y[:, :3] += x[:, :3]
++    model = CanCorr(y[:30], x[:30], penalty=(1, 2), standardize=True)
++    with pytest.raises(ValueError, match="independent"):
++        model.permutation_test(n_resamples=9)
++    with pytest.raises(ValueError, match="independent"):
++        model.permutation_test(exog=x[:30], endog=y[:30], n_components=3)
++    result = model.permutation_test(exog=x[30:], endog=y[30:],
++                                    n_components=3, n_resamples=99, rng=42)
++    u, v = model.transform(x[30:], y[30:])
++    ordinary = CanCorr(v[:, :3], u[:, :3])
++    assert_allclose(result.cancorr, ordinary.cancorr)
++    assert_array_equal(result.pvalues, np.maximum.accumulate(result.pvalues_raw))
++    assert result.test_scope == "independent projected subspace"
++    assert "rank" in str(result.summary()).lower()
++
++
++def test_unequal_dimensions_preserve_complements_and_determinism():
++    rng = np.random.default_rng(711)
++    x, y = rng.normal(size=(40, 5)), rng.normal(size=(40, 2))
++    model = CanCorr(y, x)
++    a = model.permutation_test(n_resamples=49, rng=17)
++    b = model.permutation_test(n_resamples=49, rng=17)
++    assert_array_equal(a.null_distribution, b.null_distribution)
++    assert a.null_distribution.shape == (49, 2)
++    # Invertible within-view transformations cannot change rank inference.
++    transformed = CanCorr(y @ np.array([[2., 1.], [0., 3.]]), x * np.arange(1, 6))
++    c = transformed.permutation_test(n_resamples=49, rng=17)
++    assert_allclose(a.null_distribution, c.null_distribution, atol=1e-12)
++    assert_array_equal(a.pvalues, c.pvalues)
++
++
++@pytest.mark.parametrize("options,match", [
++    ({"n_resamples": 0}, "n_resamples"),
++    ({"n_resamples": True}, "n_resamples"),
++    ({"n_components": 0}, "n_components"),
++    ({"n_components": 1.5}, "n_components"),
++    ({"n_components": 4}, "n_components"),
++    ({"exog": np.ones((30, 3))}, "both"),
++])
++def test_invalid_arguments(options, match):
++    rng = np.random.default_rng(90)
++    model = CanCorr(rng.normal(size=(30, 2)), rng.normal(size=(30, 3)))
++    with pytest.raises(ValueError, match=match):
++        model.permutation_test(**options)
++
++
++def test_rejects_high_dimensional_and_rank_deficient_inference():
++    rng = np.random.default_rng(11)
++    model = CanCorr(rng.normal(size=(30, 20)), rng.normal(size=(30, 20)), penalty=1)
++    with pytest.raises(ValueError, match="observations"):
++        model.permutation_test(endog=rng.normal(size=(10, 20)),
++                               exog=rng.normal(size=(10, 20)), n_components=5)
++    with pytest.raises(ValueError, match="rank"):
++        model.permutation_test(endog=np.ones((40, 20)),
++                               exog=rng.normal(size=(40, 20)), n_components=3)
++
++
++def test_reporting_fewer_hypotheses_keeps_full_original_tails():
++    rng = np.random.default_rng(1)
++    model = CanCorr(rng.normal(size=(40, 3)), rng.normal(size=(40, 5)))
++    full = model.permutation_test(n_resamples=29, rng=3)
++    first = model.permutation_test(n_components=1, n_resamples=29, rng=3)
++    assert_array_equal(first.null_distribution, full.null_distribution[:, :1])
++    assert_array_equal(first.pvalues, full.pvalues[:1])
++
++
++def test_perfect_link_no_zero_pvalue_or_nan_statistic():
++    rng = np.random.default_rng(8)
++    x = rng.normal(size=(30, 1))
++    result = CanCorr(x, x).permutation_test(n_resamples=19, rng=16)
++    assert result.pvalues[0] == 1 / 20
++    assert not np.isnan(result.statistic).any()

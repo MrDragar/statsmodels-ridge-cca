@@ -1,0 +1,24 @@
+{
+  "description": "Rank inference. Dimensions, generator and penalty grid are read from proposal.json. Other values are experiment choices, not numbers specified by the proposal.",
+  "seed": 20261216,
+  "repetitions": 500,
+  "n_resamples": 499,
+  "n_components": 3,
+  "train_fraction": 0.5,
+  "cases": {
+    "no_link": [],
+    "one_02": [0.2],
+    "one_04": [0.4],
+    "one_06": [0.6],
+    "one_link": [0.8],
+    "two_02": [0.8, 0.2],
+    "two_04": [0.8, 0.4],
+    "two_links": [0.8, 0.5],
+    "two_06": [0.8, 0.6]
+  },
+  "stress_repetitions": 2000,
+  "stress_cases": [
+    {"n": 8, "correlations": [0.99999, 0.99999]},
+    {"n": 25, "correlations": [0.89, 0.89]}
+  ]
+}

@@ -17,6 +17,8 @@ class SyntheticCCAData:
     cov_xy: np.ndarray
     cov_xx: np.ndarray
     cov_yy: np.ndarray
+    x_population_basis: np.ndarray
+    y_population_basis: np.ndarray
 
 
 def make_cca_data(n, p, q, correlations, rng=None, *, structure='factor',
@@ -50,7 +52,10 @@ def make_cca_data(n, p, q, correlations, rng=None, *, structure='factor',
     -------
     SyntheticCCAData
         Observations, population correlations, canonical directions and
-        all three population covariance blocks.
+        all three population covariance blocks. ``x_population_basis`` and
+        ``y_population_basis`` retain all latent factor directions normalized
+        to population variance one, including unlinked factors. They are
+        diagnostic oracle information and must not enter any fitted method.
     """
     for value, minimum in [(n, 2), (p, 1), (q, 1)]:
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < minimum:
@@ -84,4 +89,6 @@ def make_cca_data(n, p, q, correlations, rng=None, *, structure='factor',
     cov_yy = np.eye(q) + factor_variance * uy @ uy.T
     ax, ay = qx[:, :k] / np.sqrt(1 + factor_variance), qy[:, :k] / np.sqrt(1 + factor_variance)
     cov_xy = (qx[:, :k] * (rho * (1 + factor_variance))) @ qy[:, :k].T
-    return SyntheticCCAData(x, y, rho.copy(), ax, ay, cov_xy, cov_xx, cov_yy)
+    return SyntheticCCAData(x, y, rho.copy(), ax, ay, cov_xy, cov_xx, cov_yy,
+                            ux / np.sqrt(1 + factor_variance),
+                            uy / np.sqrt(1 + factor_variance))
