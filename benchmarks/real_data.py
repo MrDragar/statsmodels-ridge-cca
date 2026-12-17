@@ -51,13 +51,11 @@ def validate_split(train, test):
 def load_tcga():
     """Read only the pinned data object, without installing mixOmics."""
     source = ROOT / 'data/raw/breast.TCGA.rda'
-    manifest = json.loads((ROOT / 'data/sources.json').read_text())
-    expected = next(r['sha256'] for r in manifest['artifacts']
-                    if r['path'] == 'data/raw/breast.TCGA.rda')
+    expected = '0812db063ceee018470b59249a27289e8231909b9ec858c9b3e8fc9ead67af48'
     actual = hashlib.sha256(source.read_bytes()).hexdigest()
     if actual != expected:
-        raise ValueError('TCGA source checksum differs from pinned manifest')
-    output = ROOT / 'research/cache/tcga_export'
+        raise ValueError('TCGA source checksum differs from the pinned SHA-256')
+    output = ROOT / 'reports/cache/tcga_export'
     output.mkdir(parents=True, exist_ok=True)
     script = '''
 args <- commandArgs(TRUE)

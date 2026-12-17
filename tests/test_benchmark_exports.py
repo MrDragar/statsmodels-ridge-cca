@@ -19,7 +19,7 @@ def sample_report():
                                           'cv_scores': [[-.4, -.2], [.2, .4], [-.3, -.1], [-.2, 0]],
                                           'mean_cv': .3, 'fit_seconds': .01,
                                           'selection_and_refit_seconds': .5},
-                         'legacy_cancorr': {'error': 'collinear'},
+                         'classical_cancorr': {'error': 'collinear'},
                          'ridge_fixed': {'population_correlations_of_fitted_projections': [.15 if rep == 0 else .25],
                                          'train_correlations': [.8], 'penalty': [1, 1],
                                          'fit_seconds': .01}},
@@ -31,7 +31,7 @@ def test_csv_summary_uses_sample_sd_and_preserves_failed_methods():
     tables = csv_tables(sample_report())
     rows = tables['synthetic_summary.csv']
     good = next(r for r in rows if r['method'] == 'ridge_cancorr')
-    bad = next(r for r in rows if r['method'] == 'legacy_cancorr')
+    bad = next(r for r in rows if r['method'] == 'classical_cancorr')
     assert math.isclose(good['correlation_mean'], .2)
     assert math.isclose(good['correlation_std'], math.sqrt(.02))
     assert good['n_runs'] == 2

@@ -1,0 +1,28 @@
+dataset,n,p,q,phase,fold,n_train,n_test,method,status,error,component,train_correlation,penalized_root,penalty_x,penalty_y,validation_component,validation_correlation_mean,validation_correlation_std,test_correlation
+tcga_breast,150,200,184,published_test,,150,70,classical_cancorr,not_applicable,exog is collinear.,1,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,classical_cancorr,not_applicable,exog is collinear.,2,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,classical_cancorr,not_applicable,exog is collinear.,3,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,ridge_cancorr,ok,,1,0.9859910122722317,0.9362528375643676,1.0,1.0,1,0.9256630869490593,0.05350193193286649,0.9502865217605304
+tcga_breast,150,200,184,published_test,,150,70,ridge_cancorr,ok,,2,0.9693731910839531,0.8800107324824437,1.0,1.0,1,0.9256630869490593,0.05350193193286649,0.6810675691834482
+tcga_breast,150,200,184,published_test,,150,70,ridge_cancorr,ok,,3,0.9676068608686601,0.8348865609211737,1.0,1.0,1,0.9256630869490593,0.05350193193286649,0.8811910531311483
+tcga_breast,150,200,184,published_test,,150,70,sklearn_cca,ok,,1,1.0,,,,,,,0.2476314829917711
+tcga_breast,150,200,184,published_test,,150,70,sklearn_cca,ok,,2,0.9999999999999993,,,,,,,0.21488390251223466
+tcga_breast,150,200,184,published_test,,150,70,sklearn_cca,ok,,3,0.999999999999999,,,,,,,0.17574298508328148
+tcga_breast,150,200,184,published_test,,150,70,sklearn_pls,ok,,1,0.8456295606357861,,,,,,,0.8851082436304331
+tcga_breast,150,200,184,published_test,,150,70,sklearn_pls,ok,,2,0.8012304912194352,,,,,,,0.6057288965470764
+tcga_breast,150,200,184,published_test,,150,70,sklearn_pls,ok,,3,0.8112121667975403,,,,,,,0.6404824745030521
+tcga_breast,150,200,184,published_test,,150,70,cca_zoo,ok,,1,0.9859910122722323,,1,1,1,0.9256630869490593,0.05350193193286595,0.9502865217605309
+tcga_breast,150,200,184,published_test,,150,70,cca_zoo,ok,,2,0.9693731910839536,,1,1,1,0.9256630869490593,0.05350193193286595,0.6810675691834529
+tcga_breast,150,200,184,published_test,,150,70,cca_zoo,ok,,3,0.96760686086866,,1,1,1,0.9256630869490593,0.05350193193286595,0.8811910531311445
+tcga_breast,150,200,184,published_test,,150,70,r_ridge,ok,,1,0.985991012272232,0.9362528375643671,1,1,1,0.9256630869490593,0.05350193193286635,0.9502865217605306
+tcga_breast,150,200,184,published_test,,150,70,r_ridge,ok,,2,0.9693731910839538,0.8800107324824433,1,1,1,0.9256630869490593,0.05350193193286635,0.6810675691834474
+tcga_breast,150,200,184,published_test,,150,70,r_ridge,ok,,3,0.9676068608686602,0.8348865609211746,1,1,1,0.9256630869490593,0.05350193193286635,0.8811910531311492
+tcga_breast,150,200,184,published_test,,150,70,r_classical,not_applicable,Classical CCA requires full column ranks,1,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,r_classical,not_applicable,Classical CCA requires full column ranks,2,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,r_classical,not_applicable,Classical CCA requires full column ranks,3,,,,,,,,
+tcga_breast,150,200,184,published_test,,150,70,r_pma,ok,,1,0.8803014819292954,,0.4,0.4,1,0.8603126004828058,0.026875130127243806,0.9087176954718871
+tcga_breast,150,200,184,published_test,,150,70,r_pma,ok,,2,0.8062167492310865,,0.4,0.4,1,0.8603126004828058,0.026875130127243806,0.7565678408875538
+tcga_breast,150,200,184,published_test,,150,70,r_pma,ok,,3,0.8161241192583623,,0.4,0.4,1,0.8603126004828058,0.026875130127243806,0.8418304606404644
+tcga_breast,150,200,184,published_test,,150,70,ridge_fixed,ok,,1,0.9859910122722317,0.9362528375643676,1,1,,,,0.9502865217605304
+tcga_breast,150,200,184,published_test,,150,70,ridge_fixed,ok,,2,0.9693731910839531,0.8800107324824437,1,1,,,,0.6810675691834482
+tcga_breast,150,200,184,published_test,,150,70,ridge_fixed,ok,,3,0.9676068608686601,0.8348865609211737,1,1,,,,0.8811910531311483

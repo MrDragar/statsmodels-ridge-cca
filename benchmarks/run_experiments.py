@@ -1,4 +1,4 @@
-"""Run tuned baselines and proposal correctness checks without permutation tests.
+"""Run tuned baselines and correctness checks without permutation tests.
 
 MPLCONFIGDIR=/tmp/hdda-matplotlib OPENBLAS_NUM_THREADS=1 \
     .venv/bin/python -m benchmarks.run_experiments
@@ -22,14 +22,12 @@ from statsmodels.multivariate.cancorr import CanCorr
 from threadpoolctl import threadpool_info, threadpool_limits
 
 from benchmarks.methods import (
-    BASE,
+    CHECKOUT,
     Projection,
     fit_python,
     folds,
     from_cancorr,
-    legacy_cancorr,
     paired_corr,
-    preprocessing,
     tune_python,
 )
 from benchmarks.real_data import load_real
@@ -37,9 +35,9 @@ from benchmarks.synthetic import make_cca_data
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'reports/implementation'
-METHODS = ['legacy_cancorr', 'ridge_cancorr', 'sklearn_cca', 'sklearn_pls',
+METHODS = ['classical_cancorr', 'ridge_cancorr', 'sklearn_cca', 'sklearn_pls',
            'cca_zoo', 'r_ridge', 'r_classical', 'r_pma', 'ridge_fixed']
-LABELS = {'legacy_cancorr': 'CanCorr исходный, α=0',
+LABELS = {'classical_cancorr': 'CanCorr classical',
           'ridge_cancorr': 'CanCorr ridge + K-fold', 'sklearn_cca': 'sklearn CCA',
           'sklearn_pls': 'sklearn PLSCanonical', 'cca_zoo': 'CCA-Zoo RidgeCCA + K-fold',
           'r_ridge': 'R CCA::rcc + K-fold', 'r_classical': 'R CCA::cc',
@@ -69,7 +67,7 @@ def save(path, value):
 class RWorker:
     def __init__(self):
         self.stderr = (OUT / 'r_baselines.log').open('a')
-        self.proc = subprocess.Popen(['Rscript', 'benchmarks/r_baselines.R'], cwd=ROOT,
+        self.proc = subprocess.Popen(['Rscript', 'r/baselines.R'], cwd=ROOT,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.stderr, text=True, bufsize=1,
                                      env={**os.environ, 'OPENBLAS_NUM_THREADS': '1'})
@@ -200,7 +198,7 @@ def run_case(worker, x, y, settings, seed, k, data=None, test=None):
             records[method] = {'error': str(exc)}
     if 'ridge_cancorr' not in models:
         raise RuntimeError('The implemented ridge estimator failed')
-    tmp = ROOT / 'research/cache/benchmark_inputs'
+    tmp = ROOT / 'reports/cache/benchmark_inputs'
     tmp.mkdir(parents=True, exist_ok=True)
     for name, array in [('x', x), ('y', y)]:
         np.savetxt(tmp / f'{name}.csv', array, delimiter=',', fmt='%.17g')
@@ -232,28 +230,22 @@ def run_case(worker, x, y, settings, seed, k, data=None, test=None):
             ours['penalty'], records['r_ridge']['penalty']))
         checks['independent_r_cv_max_absolute_error'] = float(np.nanmax(abs(
             np.asarray(ours['cv_scores']) - np.asarray(records['r_ridge']['cv_scores'], dtype=float))))
-    if 'legacy_cancorr' in models:
-        xs, ys, *_ = preprocessing(x, y)
-        original, new = legacy_cancorr()(ys, xs), CanCorr(ys, xs, penalty=(0, 0))
-        checks['zero_penalty_exact_legacy_outputs'] = all(np.array_equal(a, b) for a, b in (
-            (original.cancorr, new.cancorr), (original.x_cancoef, new.x_cancoef),
-            (original.y_cancoef, new.y_cancoef)))
-        if 'r_classical' in models:
-            # R reference coefficients are on raw features; compare score roots
-            # and subspaces in those same raw coordinates via the adapter.
-            original_raw = models['legacy_cancorr']
-            original_raw.roots = new.penalized_roots[:k]
-            checks['classical_r'] = correctness(original_raw, response['r_classical'], x, y)
+    if 'classical_cancorr' in models and 'r_classical' in models:
+        # R reference coefficients are on raw features; compare score roots
+        # and subspaces in those same raw coordinates.
+        original_raw = models['classical_cancorr']
+        original_raw.roots = CanCorr(y, x, penalty=(0, 0)).penalized_roots[:k]
+        checks['classical_r'] = correctness(original_raw, response['r_classical'], x, y)
     return {'methods': records, 'correctness': checks}
 
 
 def checkpoint(report):
-    save(OUT / 'proposal_results.json', report)
+    save(OUT / 'results.json', report)
 
 
 def recheck_correctness(report, worker):
     """Strengthen saved checks without rerunning any selected grid or baseline."""
-    tmp = ROOT / 'research/cache/benchmark_inputs'
+    tmp = ROOT / 'reports/cache/benchmark_inputs'
 
     def update(case, x, y):
         penalty = case['methods']['ridge_cancorr']['penalty']
@@ -281,7 +273,7 @@ def recheck_correctness(report, worker):
         print(f'Leading-subspace reference: {name}', flush=True)
     report['correctness_verification_sha256'] = {
         str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in [ROOT / 'benchmarks/run_experiments.py', ROOT / 'benchmarks/r_baselines.R']}
+        for path in [ROOT / 'benchmarks/run_experiments.py', ROOT / 'r/baselines.R']}
     report['protocol']['correctness'] += ' Also checked nested leading subspaces of sizes 1, 2 and 3 against actual R package fits.'
     report['protocol']['timing'] += ' R final-fit timing excludes full-data preprocessing; Python includes it. R selection totals include preprocessing.'
     checkpoint(report)
@@ -302,12 +294,12 @@ def main():
                         help='recheck existing selected fits against R, including leading subspaces')
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    settings = json.loads((ROOT / 'benchmarks/proposal.json').read_text())
+    settings = json.loads((ROOT / 'benchmarks/settings.json').read_text())
     source = Path(inspect.getfile(CanCorr)).resolve()
-    if not source.is_relative_to(ROOT / 'statsmodels-checkout'):
-        raise RuntimeError('Install the actual statsmodels checkout in editable mode')
+    if not source.is_relative_to(CHECKOUT):
+        raise RuntimeError('Install the statsmodels fork in editable mode; set STATSMODELS_CHECKOUT if it is not ../statsmodels')
     if args.verify_correctness_only:
-        report = json.loads((OUT / 'proposal_results.json').read_text())
+        report = json.loads((OUT / 'results.json').read_text())
         worker = RWorker()
         try:
             recheck_correctness(report, worker)
@@ -316,27 +308,32 @@ def main():
         finish_outputs(report)
         return
     sources = [source, *(ROOT / 'benchmarks' / file for file in
-                        ['methods.py', 'r_baselines.R', 'synthetic.py', 'run_experiments.py',
+                        ['methods.py', 'synthetic.py', 'run_experiments.py',
                          'export_results.py', 'tables.py', 'penalties.py', 'real_data.py'])]
-    sources.append(ROOT / 'data/sources.json')
-    hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
+    hashes = {}
+    for path in sources:
+        try:
+            name = str(path.relative_to(ROOT))
+        except ValueError:
+            name = str(path.relative_to(CHECKOUT.parent))
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     report = {'scope': 'Estimation, tuned baseline comparison and correctness; no permutation tests',
-              'settings': settings, 'source_sha256': hashes, 'statsmodels_base_commit': BASE,
+              'settings': settings, 'source_sha256': hashes,
               'python': platform.python_version(),
               'packages': {p: version(p) for p in ['numpy', 'scipy', 'statsmodels', 'scikit-learn', 'cca-zoo']},
               'numerical_libraries': [{k: item.get(k) for k in ('internal_api', 'version', 'num_threads')}
                                       for item in threadpool_info()],
-              'protocol': {'synthetic': 'Full n training, exact population evaluation using all covariance blocks, 5 independent repetitions. Latent-factor model only, proposal dimensions and population correlations.',
+              'protocol': {'synthetic': 'Full n training, exact population evaluation using all covariance blocks, 5 independent repetitions. Latent-factor model only, fixed dimensions and population correlations.',
                            'real': '5 outer folds, 5 inner folds on development data; mean signed per-fold correlations. TCGA retains published train=150/test=70. Full-development fit tuned on 150, evaluated once on untouched published test. Nutrimouse has outer CV only.',
                            'tuning': 'First score correlation. Identical folds and additive-ridge grid across implementations. R reuses fold SVDs in exact grid scorer; final fits use actual CCA::rcc. PMA uses its own L1-bound grid and 100 iterations.',
                            'fixed_penalty': 'The same CanCorr estimator with a predeclared fixed pair, trained on identical samples and evaluated on the same population or external folds. External scores do not select penalties.',
                            'timing': 'Wall seconds, BLAS threads=1. fit_seconds excludes tuning; Python tuned fits are separately timed repeats. R timings include fold-cache preparation and package validation check. Initial namespace/import startup and data I/O excluded.',
                            'correctness': 'Ridge reference at identical penalties; relative errors <1e-6 and max sin(principal angle)<1e-6. Classical outputs must equal pristine CanCorr exactly.',
-                           'choices': 'Repetitions, signal strengths, components, grids and folds are experiment settings; only dataset dimensions come from proposal.',
+                           'choices': 'Repetitions, signal strengths, components, grids and folds are experiment settings; fixed experiment choices.',
                            'tcga': 'Pinned mixOmics breast.TCGA mRNA/miRNA, no subtype labels. Published normalisation and feature filtering are a limitation. Dataset chosen by paired assays and p>n, before fitting. UCI is historical, excluded from current comparisons.'},
               'synthetic': [], 'real': {}}
     if args.resume:
-        prior = json.loads((OUT / 'proposal_results.json').read_text())
+        prior = json.loads((OUT / 'results.json').read_text())
         if prior['settings'] != settings or prior['source_sha256'] != hashes:
             raise ValueError('Cannot resume results produced with different settings or code')
         report = prior

@@ -68,7 +68,7 @@ def penalty_tables(report):
             raise ValueError('Fixed penalties must agree within a comparison group')
         tuned, fixed = np.asarray([pair[:2] for pair in pairs]).T
         difference = tuned - fixed
-        row = dict(zip(('dataset', 'structure', 'n', 'p', 'q', 'scenario', 'evaluation'), key))
+        row = dict(zip(('dataset', 'structure', 'n', 'p', 'q', 'scenario', 'evaluation'), key, strict=True))
         row.update(component=1, n_pairs=len(pairs),
                    fixed_penalty_x=pairs[0][2][0], fixed_penalty_y=pairs[0][2][1])
         for prefix, values in [('cv_correlation', tuned), ('fixed_correlation', fixed), ('difference', difference)]:

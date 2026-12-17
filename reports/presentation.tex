@@ -1,0 +1,332 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\definecolor{DarkNavy}{RGB}{24,43,73}
+\definecolor{AccentBlue}{RGB}{0,102,204}
+\definecolor{SoftGray}{RGB}{242,244,248}
+
+\setbeamercolor{structure}{fg=DarkNavy}
+\setbeamercolor{palette primary}{bg=DarkNavy,fg=white}
+\setbeamercolor{palette secondary}{bg=AccentBlue,fg=white}
+\setbeamercolor{palette tertiary}{bg=DarkNavy,fg=white}
+\setbeamercolor{frametitle}{bg=SoftGray,fg=DarkNavy}
+\setbeamercolor{block title}{bg=DarkNavy,fg=white}
+\setbeamercolor{block body}{bg=SoftGray,fg=black}
+\setbeamercolor{block title alerted}{bg=red!75!black,fg=white}
+\setbeamercolor{block body alerted}{bg=red!5,fg=black}
+\setbeamercolor{block title example}{bg=teal!75!black,fg=white}
+\setbeamercolor{block body example}{bg=teal!5,fg=black}
+
+\setbeamerfont{frametitle}{series=\mdseries}
+\setbeamerfont{block title}{series=\mdseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+
+\makeatletter
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.44\paperwidth,ht=2.25ex,dp=1ex,center]{author in head/foot}%
+    \usebeamerfont{author in head/foot}\insertshortauthor
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.44\paperwidth,ht=2.25ex,dp=1ex,center]{title in head/foot}%
+    \usebeamerfont{title in head/foot}\insertshorttitle
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.12\paperwidth,ht=2.25ex,dp=1ex,center]{date in head/foot}%
+    \usebeamerfont{date in head/foot}\insertframenumber{} / \inserttotalframenumber
+  \end{beamercolorbox}}%
+  \vskip0pt%
+}
+\makeatother
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{url}
+
+\graphicspath{{figures/}}
+
+\title[Ridge CCA in statsmodels]{Ridge CCA and Permutation Rank Inference for \texttt{statsmodels}}
+
+\author[Naryzhnyi, Shcheniaev, Khachikov]{
+    Ilia Naryzhnyi \and
+    Iaroslav Shcheniaev \and
+    David Khachikov
+}
+
+\institute[Innopolis University]{
+    Innopolis University
+}
+
+\date[]{December 18, 2026}
+
+\begin{document}
+
+\begin{frame}[plain]
+    \titlepage
+    \begin{center}
+        \footnotesize
+        Industrial Project $\cdot$ High-Dimensional Data Analysis
+    \end{center}
+\end{frame}
+
+\begin{frame}{Problem}
+    \begin{itemize}
+        \item CCA links two views $\mathbf{X}\in\mathbb{R}^{n\times p}$,
+              $\mathbf{Y}\in\mathbb{R}^{n\times q}$ through maximally correlated
+              linear scores.
+        \item \texttt{statsmodels} \texttt{CanCorr} is classical SVD CCA:
+              it fails on wide data ($p\ge n$) and offers no ridge
+              regularization, no data-driven penalty selection, and no
+              projection of new observations.
+        \item Its only inference is a normality-based Wilks $F$
+              approximation; there are no permutation rank tests.
+    \end{itemize}
+    \vspace{0.2cm}
+    \begin{block}{The need is documented}
+        \footnotesize
+        statsmodels issue \#1111 (open since 2013): ``missing tools:
+        canonical correlation and rank test''. Our fork PR is referenced
+        there.
+    \end{block}
+    \note{Speaker: Ilia. One minute: what CCA is, what breaks at $p\ge n$,
+    and that the gap has been tracked upstream for over a decade.}
+\end{frame}
+
+\begin{frame}{Existing tools}
+    \centering
+    \small
+    \setlength{\tabcolsep}{5pt}
+    \renewcommand{\arraystretch}{1.25}
+    \begin{tabular}{lcccc}
+        \toprule
+        Tool & Ridge & Trace-rel. & CV sel. & Perm.\ tests \\
+        \midrule
+        \texttt{statsmodels} \texttt{CanCorr} & No & No & No & No (Wilks $F$) \\
+        \textbf{This work} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} \\
+        R \texttt{CCA::rcc} & Yes & Absolute $\lambda$ & No & No \\
+        \texttt{scikit-learn} \texttt{CCA} & No & No & No & No \\
+        CCA-Zoo \texttt{RidgeCCA} & Yes & Absolute $\lambda$ & Generic CV & No \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.25cm}
+    \begin{block}{}
+        \footnotesize
+        No existing Python tool combines ridge CCA, trace-relative
+        penalties, CV selection, and permutation rank inference.
+    \end{block}
+    \note{Speaker: Ilia. Walk the table row by row; CCA-Zoo has ridge but
+    absolute penalties and only generic CV hooks.}
+\end{frame}
+
+\begin{frame}{Method: ridge CCA with trace-relative penalties}
+    \begin{block}{Objective}
+        \[
+            \lambda_x=\alpha_x\frac{\operatorname{tr}(S_{xx})}{p},
+            \qquad
+            M=(S_{xx}+\lambda_x I)^{-1/2}\,S_{xy}\,(S_{yy}+\lambda_y I)^{-1/2}.
+        \]
+    \end{block}
+    \begin{itemize}
+        \item Singular values of $M$ are \texttt{penalized\_roots};
+              training Pearson correlations are reported separately
+              (\texttt{cancorr}) --- they differ under ridge.
+        \item Thin SVDs only --- never form or invert $p\times p$
+              matrices; the cost is two thin SVDs per fit.
+        \item Trace scaling: the penalized objective is invariant to the
+              units of each view (tested at scales $10^{-12}$ and
+              $10^{12}$).
+        \item \texttt{select\_cancorr\_penalty}: picks the penalty pair by
+              $K$-fold cross-validation; all preprocessing is refitted
+              inside each training fold.
+        \item Zero penalty reproduces classical \texttt{CanCorr} exactly.
+    \end{itemize}
+    \note{Speaker: Iaroslav. Derive the trace-relative scaling in one
+    sentence, explain why thin SVDs avoid squaring the condition number,
+    and stress train-only preprocessing.}
+\end{frame}
+
+\begin{frame}{API}
+    \begin{block}{Public surface, exported from \texttt{multivariate.api}}
+        \vspace{0.15cm}
+        \texttt{CanCorr(..., penalty, standardize)}
+
+        \vspace{0.2cm}
+        \texttt{select\_cancorr\_penalty(endog, exog, grid, cv)}
+
+        \vspace{0.2cm}
+        \texttt{permutation\_test(...)} \qquad
+        \texttt{transform(exog, endog)}
+    \end{block}
+    \begin{itemize}
+        \item No new runtime dependencies; numpydoc docstrings with
+              doctests.
+        \item \texttt{corr\_test} raises \texttt{NotImplementedError} for
+              positive penalties --- stated, not hidden.
+    \end{itemize}
+    \note{Speaker: Iaroslav. Show the entry points and the zero-dependency
+    guarantee; be explicit about the ridge inference gap.}
+\end{frame}
+
+\begin{frame}{Validation}
+    \begin{itemize}
+        \item 60 parametrized test cases, all passing.
+        \item Accuracy against independent R implementations on committed
+              raw fixtures: \texttt{CCA::rcc} for ridge, base R
+              \texttt{cancor} for permutation tests.
+        \item In the benchmark, every ridge fit at the selected penalty was
+              rechecked against R: \textbf{57/57 checks passed}, maximum
+              relative error $5\times10^{-13}$.
+    \end{itemize}
+    \vspace{0.2cm}
+    \begin{exampleblock}{Backward compatibility}
+        \footnotesize
+        Zero penalties reproduce the classical \texttt{CanCorr} bitwise;
+        the independent R grid search selected the same penalty pair in
+        57/57 cases.
+    \end{exampleblock}
+    \note{Speaker: David. Emphasize external references: correctness is
+    confirmed by independent implementations, not internal consistency.}
+\end{frame}
+
+\begin{frame}{Results: wide views}
+    \begin{columns}[T]
+        \begin{column}{0.52\textwidth}
+            \centering
+            \includegraphics[width=\textwidth]{implementation/synthetic_correlations.png}
+
+            \vspace{0.1cm}
+            {\scriptsize Synthetic: planted vs.\ recovered correlation.}
+        \end{column}
+        \begin{column}{0.46\textwidth}
+            \centering
+            \includegraphics[width=\textwidth]{implementation/real_correlations.png}
+
+            \vspace{0.1cm}
+            {\scriptsize Real data: Nutrimouse and TCGA breast.}
+        \end{column}
+    \end{columns}
+    \vspace{0.15cm}
+    \begin{itemize}
+        \item In both $p\ge n$ regimes scikit-learn CCA collapses
+              (near-zero correlations); ridge CCA with CV selection
+              recovers most of the planted signal.
+        \item On real data ridge dominates sklearn CCA on both datasets.
+    \end{itemize}
+    \note{Speaker: David. Ridge with CV selection recovers most of the
+    planted signal where classical CCA and sklearn collapse; same pattern
+    on real data.}
+\end{frame}
+
+\begin{frame}{Results: honest negatives and runtime}
+    \begin{block}{Negative result we report}
+        \footnotesize
+        On TCGA the CV-selected penalty equals a sensible fixed $(1,1)$:
+        selection shows no external advantage there. CV is a heuristic,
+        not a guarantee.
+    \end{block}
+    \vspace{0.15cm}
+    \centering
+    \small
+    \setlength{\tabcolsep}{6pt}
+    \renewcommand{\arraystretch}{1.2}
+    \begin{tabular}{lccc}
+        \toprule
+        $(n,p,q)$ & Fit (ours) & Selection + refit (ours) & Selection (R \texttt{rcc}) \\
+        \midrule
+        $(500,20,20)$ & 0.001 s & 0.098 s & 0.038 s \\
+        $(50,100,100)$ & 0.002 s & 0.165 s & 0.083 s \\
+        $(200,500,200)$ & 0.027 s & 2.693 s & 2.146 s \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.2cm}
+    \begin{block}{}
+        \footnotesize
+        Fits stay in milliseconds even at $(200,500,200)$.
+    \end{block}
+    \note{Speaker: Ilia. Report the TCGA negative result explicitly, then
+    the runtime table.}
+\end{frame}
+
+\begin{frame}{Live demo (2 minutes)}
+    \footnotesize
+    \begin{enumerate}
+        \item \texttt{pytest tests} --- the 60-case suite passes, no R
+              installation needed.
+        \item Notebook \texttt{ridge\_cancorr.ipynb} on wide synthetic
+              data ($n=160$, $p=120$, $q=80$): classical \texttt{CanCorr}
+              raises a collinearity error; \texttt{select\_cancorr\_penalty}
+              picks $(10,10)$ by 5-fold CV; held-out correlations rise
+              $.788/.473 \to .826/.645$; \texttt{transform} projects the 80
+              held-out rows.
+        \item Real data (CCARD, $n=72$): CV-selected training correlations
+              match the classical fit.
+    \end{enumerate}
+    \vspace{0.2cm}
+    \begin{block}{What the demo shows}
+        \footnotesize
+        The tool works end to end on real data and the tests pass ---
+        installable, tested, reproducible.
+    \end{block}
+    \note{Speaker: David. Run the test suite first, then the notebook end
+    to end. Keep to two minutes.}
+\end{frame}
+
+\begin{frame}{Limitations}
+    \begin{itemize}
+        \item Penalized p-values are unvalidated: the permutation argument
+              is proven for the unpenalized case, so ridge results must be
+              read as exploratory until calibrated.
+        \item Later-rank permutation tests have no finite-sample guarantee
+              --- a warning is emitted; use the first component with
+              confidence.
+        \item The penalty does not select variables: for sparse CCA use
+              e.g.\ \texttt{PMA}.
+    \end{itemize}
+    \vspace{0.25cm}
+    \begin{exampleblock}{Takeaway}
+        Ridge CCA closes the wide-view gap in \texttt{statsmodels};
+        permutation inference adds rank tests for classical CCA; everything
+        is tested against independent R references. Next: penalized
+        inference.
+    \end{exampleblock}
+    \note{Speaker: Iaroslav. State the scope change versus the proposal
+    plainly, then finish with the takeaway.}
+\end{frame}
+
+\begin{frame}{Team contributions}
+    \footnotesize
+    \textbf{Ilia Naryzhnyi} --- ridge CCA estimator, thin-SVD numerical
+    core, R \texttt{CCA::rcc} reference harness and accuracy tests.
+
+    \vspace{0.25cm}
+    \textbf{Iaroslav Shcheniaev} --- penalty selection with SVD reuse,
+    leakage/RNG tests, notebook, documentation, Sphinx/doctest validation.
+
+    \vspace{0.25cm}
+    \textbf{David Khachikov} --- permutation rank inference, base-R
+    reference fixtures, benchmark design, R baselines, real-data pipeline.
+
+    \vspace{0.25cm}
+    \textbf{All} --- code review, report and slides, packaging, live demo;
+    everyone is ready to answer questions on any part of the project.
+    \note{Speaker: all.}
+\end{frame}
+
+\begin{frame}{Thank you}
+    \centering
+    \vfill
+    {\Huge Thank you!}\\[0.35cm]
+    {\large Questions and discussion}
+    \vfill
+\end{frame}
+
+\end{document}

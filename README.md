@@ -1,16 +1,11 @@
-# Ridge CCA для statsmodels
+# Ridge CCA for statsmodels (Team05, HDDA course project)
 
-Требования: [proposal](proposal/proposal_submitted.pdf) и
-[комментарий преподавателя](proposal/feedback.md). Статус и оставшиеся работы:
-[рабочий план](notes/project_plan_ru.md). Формулы и нормировки:
-[методическая записка](notes/method_note_stage1_ru.md).
-
-Изменён **сам CanCorr** в `statsmodels-checkout`, исходная ревизия
-`295b96e65000793aeaf9a95fd7e97e73bace6557`. `.venv` использует editable install.
-Переносимые изменения — [statsmodels.patch](statsmodels.patch), условия
-распространения statsmodels — [LICENSES/statsmodels.txt](LICENSES/statsmodels.txt).
-R и сторонние пакеты служат references/baselines и не добавляют runtime-зависимостей
-расширению statsmodels.
+The estimator lives in the statsmodels fork
+[davidkhachikov/statsmodels](https://github.com/davidkhachikov/statsmodels),
+branch `ridge-cancorr`: `CanCorr` gains two trace-relative ridge penalties,
+`transform`, and `select_cancorr_penalty` for K-fold penalty selection. This
+repository holds the benchmark and comparison code; the editable fork install
+is the runtime dependency.
 
 ```python
 from statsmodels.multivariate.api import CanCorr, select_cancorr_penalty
@@ -23,521 +18,121 @@ selection = select_cancorr_penalty(
 x_scores, y_scores = selection.model.transform(x_test, y_test)
 ```
 
-Пара штрафов означает `(alpha_x, alpha_y)`. Абсолютный штраф для каждой view:
-`lambda = alpha * trace(S) / n_features`, где S оценивается после train preprocessing.
-Means/scales и масштабы штрафов обучаются внутри каждого train fold.
-`penalized_roots` — значения штрафной задачи, `cancorr` — Pearson correlations
-train scores. При ridge они различаются. Нулевые штрафы с обычными defaults
-сохраняют прежний расчёт CanCorr.
+A penalty pair is `(alpha_x, alpha_y)`. The absolute penalty for each view is
+`lambda = alpha * trace(S) / n_features`, where `S` is estimated after train
+preprocessing. Means, scales and penalty scales are learned inside each train
+fold. `penalized_roots` are the values of the penalized objective; `cancorr`
+holds Pearson correlations of the train scores, which differ under ridge.
+Zero penalties with the usual defaults reproduce the classical `CanCorr`
+calculation exactly.
 
-## Дизайн экспериментов, обновление 2026-12-16
+## Experiment design
 
-Сравниваются исходный CanCorr, наш ridge с K-fold, sklearn CCA и PLSCanonical,
-CCA-Zoo RidgeCCA, R CCA::rcc/cc и PMA::CCA. PMA решает отдельную sparse CCA
-задачу. Numerical reference для ridge — настоящий R CCA::rcc на одинаково
-обработанных данных и при одинаковых штрафах.
+Compared methods: classical CanCorr, our ridge CanCorr with K-fold selection,
+sklearn CCA, sklearn PLSCanonical, CCA-Zoo RidgeCCA, R `CCA::rcc`/`cc` and
+`PMA::CCA` (a separate sparse CCA problem). The numerical ridge reference is
+R `CCA::rcc` on identically preprocessed data at identical penalties.
 
-Ridge-реализации получают одинаковые folds и 25 пар alpha из
-`{.001,.01,.1,1,10}`. R независимо выбирает пару с exact grid scorer, повторно
-использующим fold SVD, и проверяет его против package fit. PMA подбирает
-свои 25 пар L1 bounds из `{.25,.4,.6,.8,1}`. Критерий всех подборов — средняя
-знаковая validation-корреляция **первой компоненты** по пяти внутренним folds.
-После выбора модель обучается заново на всём соответствующем train.
-CanCorr с фиксированными `(1,1)` служит контролем пользы подбора.
+Ridge implementations receive the same folds and 25 penalty pairs from
+`{.001, .01, .1, 1, 10}`. R selects a pair independently with an exact grid
+scorer reusing fold SVDs. The criterion everywhere is the mean signed
+validation correlation of the **first component** over five inner folds; the
+selected model is then refit on the full train. CanCorr ridge at fixed `(1, 1)`
+serves as a no-selection control. All settings are fixed choices recorded in [settings.json](benchmarks/settings.json).
 
-Все численные настройки, кроме размеров из proposal, — явно зафиксированные
-решения эксперимента в [proposal.json](benchmarks/proposal.json).
+### Synthetic data
 
-### Синтетика
+Proposal dimensions: `(n, p, q) = (500, 20, 20), (50, 100, 100), (200, 500, 200)`.
+For each dimension: no signal, one true correlation .8, two correlations
+(.8, .5); five independent repetitions each. A Gaussian latent-factor model
+(five directions per block, factor variance 9, independent noise variance 1)
+yields observed canonical correlations exactly equal to the specified rho.
+Quality of projections is evaluated exactly against the known population
+covariance blocks, never seen by penalty selection.
 
-Размеры proposal: `(n,p,q)=(500,20,20), (50,100,100), (200,500,200)`.
-Для каждого размера: нет связей, одна истинная корреляция .8, две (.8,.5),
-по пять независимых повторений. Используется Gaussian latent-factor model:
-пять направлений на блок, добавочная дисперсия каждого фактора 9, независимый
-шум дисперсии 1. Корреляции латентных координат равны `rho*10/9`, поэтому
-канонические корреляции наблюдаемых блоков точно равны заданным rho. В нулевом
-сценарии сохраняется та же маргинальная факторная структура, факторы блоков
-независимы. Генератор находится в `benchmarks/synthetic.py`, случайные числа
-создаёт NumPy. Специального генератора CCA с заданными rho в закреплённом
-checkout statsmodels не найдено.
+### Real data
 
-Обучение использует полное n. Качество проекций вычисляется точно через известные
-`Sigma_xx`, `Sigma_yy`, `Sigma_xy`, отдельно от train. Истинная ковариация не
-доступна подбору штрафов. Principal angles показывают восстановление истинного
-сигнального подпространства.
+- **Nutrimouse**: 40 subjects, 120 gene and 21 lipid features; external
+  5-fold evaluation with a fresh 5-fold selection inside each train.
+- **TCGA breast, mRNA/miRNA**: 200 and 184 features, published
+  150 train / 70 test split. Nested 5-fold selection runs on the 150 train
+  only; the final model is evaluated once on the untouched 70 test subjects.
 
-### Реальные данные
+## Results
 
-- **Nutrimouse**: 40 объектов, 120 gene features и 21 lipid feature.
-  Внешняя 5-fold оценка, внутри каждого train новый 5-fold подбор.
-- **TCGA breast, mRNA/miRNA**: 200 и 184 признака, опубликованные **150 train / 70 test**.
-  Nested 5-fold проводится только на 150 train. Итоговая модель подбирает штрафы
-  и обучается на этих 150 объектах, затем один раз оценивается на 70 исходных
-  test-объектах. Метки подтипов не используются. Исходная нормализация и
-  фильтрация авторами остаются ограничением набора.
+First population/test correlation, mean ± sample std (ddof=1) over five
+independent synthetic sets or external folds.
 
-UCI Multiple Features исключён из актуальных сравнений. Две его views описывают
-одни изображения, а почти единичные корреляции слабо различают методы. Старые
-реальные результаты сохранены локально в `reports/archive/implementation_2026-11-05/`.
-Данные не выбирались по результатам новых test-корреляций.
-[Источники и ограничения](data/README.md).
+Synthetic, one true correlation .8:
 
-## Результаты факторной синтетики
-
-Одна истинная корреляция .8. В таблице — точная популяционная корреляция
-найденной первой пары, mean ± sample std по пяти независимым наборам.
-
-| n, p, q | CanCorr ridge с подбором | sklearn CCA | CanCorr ridge (1,1) |
+| n, p, q | CanCorr ridge + selection | sklearn CCA | CanCorr ridge (1,1) |
 |---|---|---|---|
 | 500, 20, 20 | .7871 ± .0025 | .7817 ± .0027 | .7864 ± .0037 |
 | 50, 100, 100 | .6307 ± .0899 | .1064 ± .0993 | .6395 ± .0789 |
 | 200, 500, 200 | .7365 ± .0101 | .0187 ± .0184 | .7201 ± .0112 |
 
-При двух истинных связях (.8,.5) и (50,100,100) наш ridge даёт
-(.6195 ± .1130, .3156 ± .1497), при (200,500,200) —
-(.7197 ± .0493, .4132 ± .0602).
+With two correlations (.8, .5) the ridge selection gives
+(.6195 ± .1130, .3156 ± .1497) at (50, 100, 100) and
+(.7197 ± .0493, .4132 ± .0602) at (200, 500, 200).
 
-Рост восстановления при factor обусловлен структурой распределения данных.
-В этом сценарии ridge превосходит sklearn CCA при p>n. Подбор штрафов не всегда
-лучше контроля (1,1), в частности при n=50. У всех методов сохраняется разброс
-между повторениями. Полные таблицы включают остальные baselines, все сценарии,
-выбранные пары и Correctness.
+Real data, first test correlation:
 
-## Результаты на реальных данных
-
-Первая test-корреляция, mean ± sample std по пяти внешним folds:
-
-| Данные | CanCorr ridge с подбором | sklearn CCA | CanCorr ridge (1,1) |
+| Data | CanCorr ridge + selection | sklearn CCA | CanCorr ridge (1,1) |
 |---|---|---|---|
 | Nutrimouse | .9468 ± .0416 | .6314 ± .2416 | .9074 ± .0262 |
-| TCGA, только train=150 для nested CV | .9138 ± .0667 | .2402 ± .1325 | .9141 ± .0753 |
+| TCGA (nested CV on train=150) | .9138 ± .0667 | .2402 ± .1325 | .9141 ± .0753 |
 
-На опубликованном TCGA test=70 итоговые корреляции трёх пар нашего ridge:
-**.9503, .6811, .8812**. У sklearn CCA: .2476, −.1055, .1653.
-Это одна отдельная test-выборка, поэтому эти числа не имеют std по folds.
-Выбраны штрафы **(1,1)**, результат совпал с фиксированным контролем.
-Внешнее преимущество подбора над (1,1) на TCGA не установлено.
-Связь остаётся сильной, но качество обычной CCA и регуляризованных методов
-существенно различается. Окончательный split не менялся по результатам оценки.
+On the published TCGA test=70 the selected penalties were `(1, 1)`; the three
+test correlations are .9503, .6811, .8812 (sklearn CCA: .2476, −.1055, .1653).
+This is a single test sample, so no std is reported. The external advantage
+of selection over the fixed `(1, 1)` control is not established on TCGA.
 
-Correctness относительно R пройден в **57/57** случаях. Максимальная relative
-error roots — 3.8e-13, Pearson correlations — 1.2e-13. Независимый подбор R
-выбрал ту же пару в 57/57 случаях. Нулевые штрафы точно воспроизвели исходный
-CanCorr во всех 15 применимых случаях. Это подтверждает численную реализацию,
-но не заменяет проверку значимости связей.
+Correctness against R passed in 57/57 cases (max relative error 3.8e-13 for
+roots, 1.2e-13 for correlations); the independent R selection chose the same
+penalty pair in 57/57 cases, and zero penalties reproduced the classical
+CanCorr exactly in all 15 applicable cases.
 
-## Результаты и файлы
+## Output files
 
-После `benchmarks.run_experiments` файлы появляются в `reports/implementation/`:
+After `benchmarks.run_experiments`, `reports/implementation/` contains:
 
-- `benchmark_tables.md` — полные таблицы методов и Correctness.
-- `synthetic_summary.csv`, `synthetic_runs.csv` — mean/std и отдельные запуски,
-  с обязательным полем `structure`.
-- `real_summary.csv` — mean/std внешних folds, `real_runs.csv` — все fits.
-- `real_holdout.csv` — отдельные test-корреляции TCGA на 70 объектах.
-  Это одна test-выборка, std для неё не придумывается.
-- `penalty_grid.csv` — все кандидаты, оценки внутренних folds, mean/std и выбор.
-- `penalty_choices.csv` — выбранные пары, mean/std validation, разрыв до
-  следующего кандидата и отметка границы сетки.
-- `penalty_selection_summary.csv` — парные разности CV − fixed, раздельно
-  по синтетической структуре, внешним folds и опубликованному test.
-- `correctness.csv` — сверка с R, `runtime.csv` — время отдельно от чисел.
-- `proposal_results.json` — подробные результаты, seeds, индексы, версии и hashes.
+- `benchmark_tables.md` — full method and correctness tables;
+- `synthetic_summary.csv`, `synthetic_runs.csv`, `real_summary.csv`,
+  `real_runs.csv`, `real_holdout.csv` — per-run and aggregated results;
+- `penalty_grid.csv`, `penalty_choices.csv`, `penalty_selection_summary.csv`
+  — selection details and CV − fixed differences;
+- `correctness.csv`, `runtime.csv`, `results.json` — R comparison,
+  timings, seeds, versions and source hashes;
+- `synthetic_correlations.png`, `penalty_frequencies_synthetic.png`,
+  `real_correlations.png`, `penalty_cv_real.png`.
 
-Простые PNG: `synthetic_correlations.png` и `penalty_frequencies_synthetic.png`
-показывают факторную синтетику.
-`real_correlations.png` и `penalty_cv_real.png` показывают внешние folds реальных
-наборов. Красная рамка на CV grid отмечает выбранную пару.
+## Reproduction
 
-**Mean ± std** — среднее и выборочное стандартное отклонение (ddof=1) по пяти
-независимым синтетическим наборам или внешним folds. Это не standard error,
-не доверительный интервал и не p-value. Обучающие части внешних folds пересекаются.
-В CSV mean/std находятся в отдельных числовых столбцах, пропуски остаются пустыми.
-
-`component` — номер пары `u_j=X a_j`, `v_j=Y b_j`. Порядок и знаки задаёт train,
-они не исправляются по test, поэтому внешние корреляции могут быть отрицательными
-и не обязаны убывать. Один набор штрафов выбирается по первой паре для всей модели.
-`validation_component=1` явно отмечает этот критерий в подробных CSV.
-`train_correlation`, `test_correlation` и `population_correlation` различаются
-по данным оценки. `max_angle_x_mean_deg`/`std_deg` и аналогичные Y-столбцы
-показывают восстановление истинного сигнального подпространства: 0° — совпадение,
-около 90° — слабое восстановление. Углы относительно R относятся к Correctness.
-
-## Correctness и границы выводов
-
-На тех же матрицах и штрафах проверяются relative error roots и Pearson
-correlations относительно R (<1e-6), полные и ведущие подпространства размерностей
-1, 2, 3. Дополнительные нулевые корни R учитываются отдельно. При нулевых штрафах
-проверяется точное совпадение с исходным CanCorr.
-
-Совпадение с R проверяет вычисления, качество на population/test — оценивание.
-Максимум validation score подтверждает выполнение критерия выбора штрафов,
-а сравнение с `(1,1)` проверяет его пользу относительно одного контроля.
-Глобальная оптимальность штрафов не утверждается. Выбор на границе означает,
-что значения за пределами сетки не исследованы.
-
-## Проверка значимости канонических корреляций
-
-В самом CanCorr добавлен `permutation_test()`. Он проверяет
-`H_k: rho_k=...=rho_m=0`, допуская предыдущие ненулевые связи, и возвращает
-raw p-values и p-values с closed-testing correction (cumulative maximum).
-Существующий `corr_test()` сохранён; его F-аппроксимация при ridge не применяется.
-
-Для ridge направления, число сохраняемых компонент и штрафы определяются
-без inference-объектов. На независимых объектах внутри фиксированных проекций
-рассчитывается обычная CCA, затем проверяются её упорядоченные корни:
-
-```python
-tests = selection.model.permutation_test(
-    endog=y_inference, exog=x_inference,
-    n_components=3, n_resamples=999, rng=321,
-)
-print(tests.summary())
-```
-
-Это rank inference в сохранённых подпространствах, а не p-values конкретных
-ridge score-пар. Обнаружение k связей подтверждает как минимум k исходных связей;
-пропущенный проекцией сигнал тест не восстановит. В экспериментах проверяются
-все три заранее сохранённых корня, а не все min(p,q) корней wide-блоков.
-
-Permutation test использует остаточные канонические пространства по
-[Winkler et al.](https://doi.org/10.1016/j.neuroimage.2020.117065), а не общий
-null для k-го корня. Для последующих корней точный finite-sample уровень
-не гарантирован: малые выборки и сильные предыдущие связи проверяются отдельно.
-Permutation test требует полноранговых inference views и n больше суммы
-их размерностей; clustered/repeated-measures inference не реализована.
-Подробные формулы и обоснование второй/последующих корреляций —
-в [методической записке](notes/method_note_stage1_ru.md#significance-testing-что-именно-проверяется).
+Requires Python 3.13, R with the CCA 1.2.2 package, and C/C++/Fortran
+compilers. From the repository root:
 
 ```bash
-MPLCONFIGDIR=/tmp/hdda-matplotlib OPENBLAS_NUM_THREADS=1 .venv/bin/python -m benchmarks.inference
-```
+git clone https://github.com/davidkhachikov/statsmodels.git statsmodels
+git -C statsmodels checkout ridge-cancorr
+uv --native-tls venv --python 3.13 .venv
+uv --native-tls pip sync --python .venv/bin/python requirements.lock
+uv --native-tls pip install --python .venv/bin/python --no-build-isolation \
+    --no-deps -e ./statsmodels --config-settings=compile-args=-j2
+Rscript -e 'dir.create(".r-library", showWarnings=FALSE); install.packages(c("CCA", "PMA", "jsonlite"), lib=normalizePath(".r-library"), repos="https://cloud.r-project.org")'
+Rscript r/export_nutrimouse.R
+curl -sSL -o data/raw/breast.TCGA.rda https://raw.githubusercontent.com/mixOmicsTeam/mixOmics/54ada5c074a34a3466d2f30c54c54e43753170d3/data/breast.TCGA.rda
 
-После запуска в `reports/inference/` появляются:
-
-- `inference_runs.csv` — каждый повтор, штрафы, seed, корни, raw и adjusted p-values;
-- `inference_summary.csv` — ошибка I рода для всех трёх корней, мощность первого и второго;
-- `inference_fwer.csv` — вероятность хотя бы одного ложного отклонения;
-- `inference_controls.csv` — парные разности CV − fixed, known directions − CV,
-  full n − half n на одних и тех же повторениях;
-- `permcca_comparison.csv`, `permcca_summary.csv` — сверка с оригинальным
-  авторским кодом на одинаковых данных и перестановках, включая stress FWER;
-- `power.png`, `test_comparison.png`, `type_i_stress.png` — мощность методов,
-  сравнение тестов и проверка малых выборок;
-- `inference_results.json` — checkpoint с seeds, версиями и source hashes.
-
-В каждом основном повторении сравниваются ridge с K-fold, ridge `(1,1)` и
-sklearn CCA. Диагностический **oracle** знает population canonical directions
-генератора: он проверяет те же inference-объекты (`oracle_half`) или все n
-объектов (`oracle_full`), не обучаясь по ним. Это недоступный на реальных данных
-контроль, а не новый предлагаемый метод. Разница half − CV позволяет
-диагностически оценить потерю при обучении направлений, full − half —
-потерю при сокращении inference-выборки.
-Для каждого контроля доступны permutation и существующая
-Wilks' lambda F-аппроксимация **обычной CCA в проекциях**. Последняя не применяется
-к penalized roots.
-В парных сравнениях положительная разность означает больше отклонений: для
-мощности это преимущество, для ошибки I рода — больше ложных срабатываний.
-
-**Зачем PermCCA:** [авторский MATLAB-код Winkler et al.](https://github.com/andersonwinkler/PermCCA)
-проверяет реализацию permutation-процедуры независимо от нашего R-кода.
-Совпадение с ним не доказывает контроль ошибки I рода: для этого отдельно
-измеряется частота ложных отклонений. Numerical reference ridge остаётся R
-`CCA::rcc`. Скрипт требует GNU Octave (проверено с 11.3.0) и оригинальный
-`permcca.m` из `research.fetch_stage1`, закреплённый manifest и SHA-256.
-На вход авторского кода передаются identity и те же B перестановок, что Python.
-Код автора не изменяется. Octave нужен для этой исследовательской сверки,
-а не для использования CanCorr.
-
-На графиках интервалы — exact binomial **95% confidence intervals**, а не std.
-В таблицах средних корней одновременно указан sample std. Настройки находятся
-в [inference.json](benchmarks/inference.json): 500 повторов каждой конфигурации,
-499 перестановок, train/inference пополам, прежние 25 пар штрафов с 5-fold
-подбором; отдельные stress cases — по 2000 повторов. Все значения, кроме трёх
-размеров из proposal, — явно выбранные параметры эксперимента.
-
-`--resume` продолжает совместимый checkpoint; `--workers` меняет только число
-процессов. Seeds не зависят от порядка выполнения. CSV и PNG создаются самим
-скриптом, в Git не добавляются.
-
-Полный расчёт завершён: 13 500 независимых наборов на размерах proposal и
-4000 stress-наборов. В таблице — мощность permutation test при alpha=.05,
-в процентах. Для второй корреляции истинные связи (.8,.5); для первой — (.8).
-В каждой ячейке `ridge с подбором / sklearn CCA`; это частоты обнаружения,
-не средние корреляции. Binomial CI и Monte Carlo SE находятся в CSV.
-
-| n, p, q | Мощность первой связи .8, % | Мощность второй связи .5, % |
-|---|---:|---:|
-| 500, 20, 20 | 100 / 100 | 100 / 99.8 |
-| 50, 100, 100 | 49.6 / 9.4 | 9.0 / 0.8 |
-| 200, 500, 200 | 100 / 13.8 | 79.2 / 1.2 |
-
-Контроли для второй связи .5 при первой .8, мощность в процентах:
-
-| n, p, q | Ridge CV | Ridge (1,1) | Известные направления, half n | Известные направления, full n |
-|---|---:|---:|---:|---:|
-| 500, 20, 20 | 100 | 100 | 100 | 100 |
-| 50, 100, 100 | 9.0 | 11.4 | 44.6 | 85.6 |
-| 200, 500, 200 | 79.2 | 75.0 | 98.6 | 100 |
-
-При n=50/train=25 низкую мощность второй связи объясняют и потеря сигнала
-при обучении направлений, и малая inference-выборка. Истинный второй корень
-в сохранённом ridge CV подпространстве — .2326 ± .1095 вместо исходного .5;
-для fixed — .2691 ± .0988 (mean ± sample std по 500 наборам). Это population
-roots подпространств, не sample correlations inference-CCA.
-Для первой связи .8 мощность CV — 49.6%, fixed — 61.8%, известных направлений
-на тех же inference=25 — 97.0%, на full n — 100%. Критерий CV оптимизирует
-шумную validation-корреляцию первой пары на train=25, а не мощность rank test.
-Подбор здесь не улучшил результат относительно `(1,1)`; при n=200 для второй
-связи он дал 79.2% против 75.0%. Универсальное преимущество CV не утверждается.
-Oracle-разности — диагностические сравнения, а не аддитивное разложение причин.
-На тех же ridge CV проекциях при n=50 мощность второй связи у Wilks F — 7.8%.
-
-FWER ridge permutation test при полном null: 4.6%, 5.8%, 6.2% соответственно;
-все три 95% интервалы включают 5%. На основном grid превышений после Holm
-не обнаружено; это не доказывает точность уровня. Малая мощность второй связи
-при n=50 сохраняется в результатах: её нельзя исправить изменением настроек
-после просмотра inference-объектов.
-
-Проверка ложной третьей связи при двух ненулевых предыдущих, по 2000 повторов:
-
-| n; предыдущие rho | Permutation, Python и авторский PermCCA | Wilks F |
-|---|---:|---:|
-| 8; .99999, .99999 | 10.90% | 5.25% |
-| 25; .89, .89 | 5.75% | 4.40% |
-
-**Существенное ограничение:** для permutation при n=8 95% CI —
-**[9.57%,12.35%]**, превышение .05 сохраняется после Holm. При n=25 CI —
-[4.77%,6.86%]. Общий finite-sample контроль поздних permutation tests
-**не установлен**. Wilks F прошёл эти две проверки, но остаётся аппроксимацией.
-
-Оригинальный `permcca.m` в Octave на всех 4000 stress-наборах дал те же p-values
-для каждого корня и те же решения. Максимальная ошибка корней — 2.5e-15.
-На шести дополнительных fixtures совпали equal-view и whitened unequal-view
-варианты. Для двух raw unequal-view fixtures p-values второй корреляции
-различаются на .008 и .010 из-за разных дополнений пространства; все решения
-при .05 совпали. Это оговорённое различие методов, а не идентичность их raw API.
-
-Влияние числа перестановок и размера выборки проверяет отдельный воспроизводимый
-диагностический запуск:
-
-```bash
-MPLCONFIGDIR=/tmp/hdda-matplotlib .venv/bin/python -m research.check_permutation_size
-```
-
-Он создаёт в `reports/permutation_diagnostics/`:
-
-- `runs.csv` — seeds, все три ordered p-values и решение каждого повтора;
-- `summary.csv` — ошибка I рода / мощность выбранного корня, FWER, binomial 95% CI,
-  Monte Carlo SE, mean и sample std корреляции;
-- `permutation_count.png` — 99/499/4999 случайных перестановок на тех же двух
-  stress cases и полный перебор 8! для первых 1000 наборов n=8;
-- `sample_size.png` — n=8,25,50,100,200,500 при фиксированных 499 перестановках;
-- `metadata.json` — настройки, версии и hashes исходников.
-
-На каждой конфигурации 2000 независимых наборов. Для сравнения числа перестановок
-используются одинаковые данные и вложенные префиксы одной последовательности
-перестановок; первые 499 в точности воспроизводят прежние stress seeds. Полный
-перебор включает identity ровно один раз и использует долю превышений без
-дополнительного plus-one. Он устраняет случайность выбора перестановок, но
-сам по себе не доказывает правильность распределения статистики.
-
-При увеличении n проверяются ранги 0,1,2 и мощность второй/третьей корреляций
-при известных Gaussian связях. `second_signal` означает rho=(.8,.3,0),
-`third_signal` — (.8,.5,.3), `strong_previous` — (.99999,.99999,0).
-Здесь n — число **inference-объектов**, p=q=3;
-обучение ridge и выбор штрафов в этой диагностике отсутствуют. Это отдельные
-проверки статистического теста, не новые datasets из proposal. Контроль
-`oracle_tail_permutation` удаляет истинные предыдущие координаты генератора,
-а затем проверяет оставшиеся блоки; его нельзя применять к неизвестным
-направлениям реальных данных как готовый rank test. Его `correlation` — первый
-корень соответствующего истинного хвоста, а не k-й корень полного sample CCA.
-Графики показывают binomial 95% CI; для полного перебора указано меньшее число
-независимых наборов. Отсутствие обнаруженного превышения .05 не доказывает
-конечновыборочную точность метода.
-
-Диагностика завершена на 76 000 наборах; получено 237 000 строк результатов.
-Все 12 000 p-values прежних stress cases при B=499 воспроизведены в точности.
-На **одних и тех же первых 1000 наборах** n=8, rho=(.99999,.99999,0):
-
-| Перестановки | Ложная третья связь при alpha=.05 |
-|---|---:|
-| 99 случайных | 10.3% |
-| 499 случайных | 10.1% |
-| 4999 случайных | 10.2% |
-| Все 40 320 | 10.3% |
-
-95% CI полного перебора — [8.49%,12.35%]. Увеличение B улучшает стабильность
-решения: число несовпадений с полным перебором уменьшилось с 30/1000 при B=99
-до 5/1000 при B=4999. Но превышение ошибки I рода осталось. На всех 2000
-наборах частоты для B=99/499/4999 составили 11.15%/10.90%/10.85%.
-Контроль с истинными хвостами при B=499 дал 5.3%; Wilks F — 5.25%.
-Контроль меняет способ построения статистики и не является причинным
-разложением превышения ошибки.
-
-В отдельной проверке размера inference-выборки, по 2000 наборов и B=499:
-
-| n | Ошибка третьей связи при rho=(.99999,.99999,0) | Мощность второй при rho=(.8,.3,0) | Мощность третьей при rho=(.8,.5,.3) |
-|---|---:|---:|---:|
-| 8 | 11.00% | 4.65% | 1.35% |
-| 25 | 6.55% | 17.60% | 17.50% |
-| 50 | 5.45% | 32.85% | 47.35% |
-| 100 | 5.20% | 66.35% | 83.15% |
-| 200 | 4.85% | 94.80% | 98.70% |
-| 500 | 5.20% | 100.00% | 100.00% |
-
-Это разные null/alternative конфигурации, не мощность обнаружения отсутствующей
-связи. Для первого столбца при n=8 CI=[9.66%,12.45%], при n=50 —
-[4.50%,6.54%], при n=500 — [4.27%,6.27%]. При n=25 pointwise CI исключает
-.05, но Holm p=.098 по всем null-сравнениям. Для перестановочных методов
-превышения после Holm обнаружены при n=8 с почти идеальными предыдущими связями.
-У Wilks F дополнительно обнаружено 7.05% при полном null и n=200
-(CI=[5.97%,8.26%], Holm p=.0032); у permutation на тех же данных — 6.60%
-(Holm p=.0735). Эти результаты сохранены и не заменяются более удачным запуском.
-Дополнительная независимая проверка только Wilks F на 10 000 Gaussian наборах
-n=200,p=q=3 дала 491/10000=4.91% (CI=[4.49%,5.35%]); seed=202612180.
-Она не подтвердила устойчивого превышения в этом случае. Это разовая проверка
-необычной точки, отдельно от основного запуска 76 000 наборов.
-Увеличение n помогло в изученной Gaussian-модели; универсальная граница
-«начиная с n=50 тест точен» из этого не следует. Повышение мощности само по себе
-не исправляет нарушение уровня, а отсутствие проблем на конечном grid
-не заменяет доказательство.
-
-Столбец `correlation` в новых inference CSV — обычный канонический корень
-после recanonicalization inference-проекций. Его нельзя объединять с
-`test_correlation` фиксированных направлений прежнего estimation benchmark.
-Численные проверки с R, classical compatibility и проверки RNG проходят.
-Страница API собрана Sphinx без предупреждений; весь сайт statsmodels не собирался.
-До чистки дополнительного теста сквозной повтор 16 наборов benchmark и 10
-авторских сверок с workers=1 и workers=2 дал побитовое совпадение всех 11 файлов;
-повтор полного `--resume` также совпал. Все 17 500 seeds наборов уникальны.
-После чистки скрипты проверены отдельным сокращённым запуском; основные
-частоты permutation test в таблицах относятся к исходному полному расчёту.
-
-В Git хранятся код, tests, patch, конфигурация, зависимости, proposal и заметки.
-Результаты `reports/`, сырые данные `data/raw/`, checkout, кэши и окружения
-игнорируются. Прежняя презентация с UCI отражает предыдущий benchmark.
-
-## Значимость на реальных данных
-
-```bash
-MPLCONFIGDIR=/tmp/hdda-matplotlib .venv/bin/python -m benchmarks.real_inference
-```
-
-Нужен сохранённый результат `benchmarks.run_experiments`. Скрипт берёт прежние
-выбранные штрафы и split, переобучает CanCorr только на соответствующем train и
-перед тестами сверяет все train/test pair correlations с сохранённым отчётом.
-Подбор штрафов и числа направлений по p-values не выполняется. Проверяются
-три заранее сохранённых направления, 9999 перестановок,
-ridge с подбором и контроль `(1,1)`.
-
-В `reports/real_inference/` автоматически создаются `real_inference_runs.csv`,
-`real_inference_summary.csv`, `real_inference.json` и `real_inference.png`.
-JSON содержит протокол, seeds, предупреждения, версии, hashes исходников и
-исходного estimation report. Runs CSV сохраняет штрафы, фиксированные train/test
-pair correlations, корни ordinary CCA в inference-проекциях и оба p-values.
-Summary содержит mean и sample std по folds; для единственного TCGA holdout
-std отсутствует, поскольку повторных независимых оценок здесь нет.
-
-TCGA использует опубликованные train=150/test=70. Nutrimouse не имеет отдельного
-holdout: используются прежние пять внешних folds train=32/test=8. Сначала
-применяется cumulative maximum по корням в каждом fold, затем
-`p_k=min(1,5*min_j(p_closed[j,k]))`. Это Bonferroni по всем заранее заданным
-folds; она допускает зависимость обученных моделей. Scores разных folds не
-объединяются, p-values не усредняются. Коррекция по folds не исправляет
-неправильную калибровку локального permutation test.
-
-Результат **ridge с подбором**, p-values уже скорректированы по корням и folds:
-
-| Данные | Корреляция | Permutation | Wilks F |
-|---|---:|---:|---:|
-| Nutrimouse | 1 | .0135 | .0171 |
-| Nutrimouse | 2 | .0745 | .1984 |
-| Nutrimouse | 3 | .1040 | .2523 |
-| TCGA | 1 | .0001 | 3.406e-59 |
-| TCGA | 2 | .0001 | 1.446e-29 |
-| TCGA | 3 | .0001 | 5.368e-10 |
-
-Для Nutrimouse inference roots (mean ± sample std по пяти folds):
-.9896 ± .0067, .8666 ± .0816, .5084 ± .3035. Это ordinary canonical roots
-в сохранённых подпространствах, а не корреляции отдельных ridge score-пар.
-У TCGA соответствующие корни .9549, .8901, .6668; выбранные штрафы `(1,1)`,
-поэтому CV и fixed результаты совпали. `.0001` — минимальный Monte Carlo
-p-value при 9999 draws; нельзя интерпретировать его как точное значение
-истинной вероятности хвоста. Wilks F остаётся аппроксимацией.
-
-На TCGA обе процедуры дают малые p-values для трёх связей в проекции.
-На Nutrimouse основной permutation-анализ отвергает только первую гипотезу.
-У fixed ridge второй permutation p=.0140, F p=.0528: это не основание
-выбирать более удобный метод после просмотра результатов или объявлять вторую
-связь надёжно установленной при n=8.
-
-**Границы вывода:** это exploratory analysis.
-Поздние permutation tests не имеют общей finite-sample гарантии. Нормализация
-и фильтрация опубликованного TCGA-поднабора выполнены upstream и не повторяются
-на train этого проекта. Поэтому гарантия training-only preprocessing относится
-к нашему обучению, а не ко всей истории подготовки исходного поднабора.
-Основная модель — ridge с training-only подбором; fixed ridge и дополнительные
-тесты служат сравнениями; выбор метода по значимости не выполняется.
-
-`CanCorr.permutation_test` теперь выдаёт `HypothesisTestWarning` при запросе
-нескольких корней, с фактическими inference n,p,q. Warning и summary сообщают
-об отсутствии универсального безопасного порога n. Для первого корня отдельно
-этот warning не выдаётся. Сам warning не исправляет тест
-и не закрывает методическое требование proposal для поздних permutation tests.
-
-## Воспроизведение
-
-В установленном окружении (из корня проекта):
-
-```bash
 MPLCONFIGDIR=/tmp/hdda-matplotlib OPENBLAS_NUM_THREADS=1 .venv/bin/python -m benchmarks.run_experiments
 MPLCONFIGDIR=/tmp/hdda-matplotlib OPENBLAS_NUM_THREADS=1 .venv/bin/python -m pytest -q
-.venv/bin/ruff check benchmarks research tests
-OPENBLAS_NUM_THREADS=1 .venv/bin/python -m pytest -q -c pytest.ini -p no:randomly statsmodels-checkout/statsmodels/multivariate/tests/test_cancorr*.py
+.venv/bin/ruff check benchmarks tests
 ```
 
-`--resume` продолжает совместимый checkpoint. `--verify-correctness-only`
-перепроверяет сохранённые выбранные модели против R, включая ведущие подпространства,
-без повторного подбора штрафов. Результаты записываются после каждого случая.
-Полный test suite statsmodels и полный сайт документации пока не проверены.
-
-Для экспорта из уже сохранённого JSON без повторения экспериментов:
-
-```bash
-MPLCONFIGDIR=/tmp/hdda-matplotlib .venv/bin/python -m benchmarks.export_results
-```
-
-Генератор и folds используют явные seeds и локальные NumPy RNG. Для PMA
-задаётся R seed; RNGkind установлен явно. Скрипт ограничивает численные
-библиотеки одним потоком. Это воспроизводимость в закреплённом окружении;
-побитовое совпадение между разными BLAS/версиями библиотек не предполагается.
-Для текущих 45 синтетических и 12 реальных fits повторные численные сверки
-нашего CanCorr дали точное совпадение, включая penalty grids. Для трёх
-синтетических случаев (по одному на размер) и итогового TCGA fit дополнительно
-повторены все девять методов и Correctness: совпадение точное. При удалении
-ненужного сценария проверено побитовое совпадение всех 45 оставшихся входов.
-Факторные и реальные результаты сохранены без переоценивания параметров. Время в `runtime.csv` измеряется
-заново и между экспериментами меняется.
-
-Для нового окружения нужны Python 3.13, R и компиляторы C/C++/Fortran:
-
-```bash
-git clone https://github.com/statsmodels/statsmodels.git statsmodels-checkout
-git -C statsmodels-checkout checkout -b codex/ridge-cancorr 295b96e65000793aeaf9a95fd7e97e73bace6557
-git -C statsmodels-checkout apply ../statsmodels.patch
-uv --cache-dir /tmp/hdda-uv-cache venv --python 3.13 .venv
-uv --cache-dir /tmp/hdda-uv-cache pip sync --python .venv/bin/python requirements.lock
-CCACHE_DIR=/tmp/hdda-ccache uv --cache-dir /tmp/hdda-uv-cache pip install --python .venv/bin/python --no-build-isolation --no-deps -e ./statsmodels-checkout --config-settings=compile-args=-j2
-Rscript -e 'dir.create(".r-library", showWarnings=FALSE); install.packages(c("CCA", "PMA", "jsonlite"), lib=normalizePath(".r-library"), repos="https://cloud.r-project.org")'
-.venv/bin/python -m research.fetch_stage1
-MPLCONFIGDIR=/tmp/hdda-matplotlib OPENBLAS_NUM_THREADS=1 .venv/bin/python -m research.run_stage1
-```
-
-Использованные версии R/CCA/PMA и Python-пакетов записаны в результатах;
-Python-зависимости закреплены в `requirements.lock`. R-сверка численных fixtures
-и Nutrimouse отдельно воспроизводится через `research.run_stage1`.
-Для полной inference-сверки дополнительно установите GNU Octave. В команде
-тестов checkout отключён pytest-randomly: его переустановка глобального seed
-конфликтует с RNG teardown-fixture statsmodels. Локальные RNG и проверки
-воспроизводимости CanCorr при этом остаются включёнными.
+The fork checkout location defaults to `../statsmodels`; set
+`STATSMODELS_CHECKOUT` to override. `--resume` continues a compatible
+checkpoint; `--verify-correctness-only` rechecks saved selected fits against R.
+Python dependencies are pinned in `requirements.lock`; R and Python versions
+used are recorded in the results. Reproducibility holds within the pinned
+environment; bitwise equality across BLAS/library versions is not expected.
+Code, tests, configuration, dependencies and this documentation
+are tracked in Git; `reports/`, `data/raw/`, caches and environments are
+ignored. Data sources and limitations are described in [data/README.md](data/README.md).

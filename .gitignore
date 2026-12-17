@@ -4,18 +4,25 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .coverage
-test-data.xml
-htmlcov/
-research/cache/
 data/raw/
-statsmodels-checkout/
-reports/
 .agents/
-.aws/
-.codex/
 .env
-.env.*
 .Rhistory
 .RData
 .DS_Store
-proposal/proposal_submitted.txt
+
+# LaTeX build artifacts
+reports/*.aux
+reports/*.bbl
+reports/*.blg
+reports/*.fdb_latexmk
+reports/*.fls
+reports/*.log
+reports/*.out
+reports/*.nav
+reports/*.snm
+reports/*.toc
+reports/cache/
+
+# Zip deliverables are built on demand
+*.zip

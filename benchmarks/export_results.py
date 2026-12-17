@@ -14,7 +14,7 @@ from benchmarks.real_data import dataset_id
 from benchmarks.run_experiments import METHODS, OUT
 from benchmarks.tables import write_tables
 
-NAMES = {'legacy_cancorr': 'CanCorr', 'ridge_cancorr': 'CanCorr ridge (CV)',
+NAMES = {'classical_cancorr': 'CanCorr', 'ridge_cancorr': 'CanCorr ridge (CV)',
          'sklearn_cca': 'sklearn CCA', 'sklearn_pls': 'sklearn PLSCanonical',
          'cca_zoo': 'CCA-Zoo ridge (CV)', 'r_ridge': 'R rcc (CV)',
          'r_classical': 'R cc', 'r_pma': 'R PMA (CV)', 'ridge_fixed': 'CanCorr ridge (fixed)'}
@@ -79,7 +79,7 @@ def summarize(rows, keys, value):
     result = []
     for key, group in groups.items():
         values = [r[value] for r in group if r[value] is not None]
-        record = dict(zip(keys, key))
+        record = dict(zip(keys, key, strict=True))
         record.update(n_runs=len(values), n_total=len(group),
                       correlation_mean=average(values), correlation_std=sample_sd(values),
                       status='ok' if len(values) == len(group) else 'partial' if values else 'not_applicable')
@@ -136,8 +136,6 @@ def csv_tables(report):
         for view in ('x', 'y'):
             row[view + '_leading_max_angle_deg'] = maximum([
                 maximum(c.get(view + '_leading_principal_angles_degrees', [])) for c in group])
-        row['n_legacy_checks'] = sum('zero_penalty_exact_legacy_outputs' in c for c in group)
-        row['n_legacy_exact'] = sum(c.get('zero_penalty_exact_legacy_outputs', False) for c in group)
         correctness.append(row)
     return {'synthetic_summary.csv': syn_summary, 'synthetic_runs.csv': synthetic,
             'real_summary.csv': real_summary, 'real_runs.csv': real,
@@ -215,7 +213,7 @@ def plots(tables, settings, directory):
         valid = [r for r in tables['real_summary.csv'] if r['correlation_mean'] is not None]
         lower = min(r['correlation_mean'] - (r['correlation_std'] or 0) for r in valid)
         upper = max(r['correlation_mean'] + (r['correlation_std'] or 0) for r in valid)
-        for ax, dataset in zip(axes.flat, datasets):
+        for ax, dataset in zip(axes.flat, datasets, strict=True):
             selected = [r for r in tables['real_summary.csv'] if r['dataset'] == dataset]
             points(ax, selected, 3)
             ax.set_xlim(min(-.05, lower - .04), max(1.02, upper + .04))
@@ -240,7 +238,7 @@ def write_outputs(report, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', type=Path, default=OUT / 'proposal_results.json')
+    parser.add_argument('--input', type=Path, default=OUT / 'results.json')
     parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
     report = json.loads(args.input.read_text())

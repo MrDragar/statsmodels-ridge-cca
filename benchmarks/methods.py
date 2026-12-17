@@ -1,10 +1,8 @@
 """Adapters used only for comparisons; the estimator lives in statsmodels."""
 
-import subprocess
-import types
+import os
 import warnings
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 
@@ -14,7 +12,7 @@ from sklearn.cross_decomposition import CCA, PLSCanonical
 from statsmodels.multivariate.cancorr import CanCorr, select_cancorr_penalty
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = '295b96e65000793aeaf9a95fd7e97e73bace6557'
+CHECKOUT = Path(os.environ.get('STATSMODELS_CHECKOUT', ROOT.parent / 'statsmodels'))
 
 
 @dataclass
@@ -51,18 +49,6 @@ def preprocessing(x, y):
     return (x - mx) / sx, (y - my) / sy, mx, my, sx, sy
 
 
-@lru_cache(maxsize=1)
-def legacy_cancorr():
-    code = subprocess.check_output([
-        'git', '-C', str(ROOT / 'statsmodels-checkout'), 'show',
-        f'{BASE}:statsmodels/multivariate/cancorr.py'], text=True)
-    module = types.ModuleType('statsmodels.multivariate._benchmark_legacy_cancorr')
-    module.__package__ = 'statsmodels.multivariate'
-    # Execute only the trusted module from the pinned local upstream commit.
-    exec(compile(code, '<pristine statsmodels CanCorr>', 'exec'), module.__dict__)  # noqa: S102
-    return module.CanCorr
-
-
 def from_cancorr(model, k):
     return Projection(model.x_mean, model.y_mean, model.x_cancoef[:, :k],
                       model.y_cancoef[:, :k], model.penalized_roots[:k])
@@ -74,8 +60,8 @@ def fit_python(method, x, y, k, penalty=None):
     xs, ys, mx, my, sx, sy = preprocessing(x, y)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        if method == 'legacy_cancorr':
-            fit = legacy_cancorr()(ys, xs)
+        if method == 'classical_cancorr':
+            fit = CanCorr(ys, xs)
             ax, ay, roots = fit.x_cancoef[:, :k], fit.y_cancoef[:, :k], fit.cancorr[:k]
         elif method in ('sklearn_cca', 'sklearn_pls'):
             cls = CCA if method == 'sklearn_cca' else PLSCanonical

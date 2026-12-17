@@ -1,85 +1,29 @@
-# Реальные данные
+# Real data
+
+Raw files live in the ignored `data/raw/` and are not distributed.
 
 ## Nutrimouse
 
-Набор из proposal: 40 мышей, gene view 120 признаков, lipid view 21 признак.
-Экспортируется из R CCA 1.2.2 скриптом `research/r_reference.R` в
-`data/raw/nutrimouse/`. Исходный порядок пар сохранён, diet/genotype не входят
-в признаки. Источник: Martin et al. (2007), пакет CCA, GPL (>= 2).
-SHA-256 экспорта — в `reports/stage1/nutrimouse_checks.json`.
-Сырые данные не включаются в расширение statsmodels.
+40 mice, gene view with 120 features, lipid view with 21 features.
+Exported from the R CCA 1.2.2 package by `benchmarks/export_nutrimouse.R`
+into `data/raw/nutrimouse/`. Source: Martin et al. (2007), R package CCA,
+GPL (>= 2). Diet and genotype labels are not part of the feature matrices.
 
-Численная сверка с R при фиксированном alpha=(1,1) сохранена отдельно от
-актуального benchmark с подбором штрафов.
+## TCGA breast: mRNA and miRNA
 
-## TCGA breast: mRNA и miRNA
+`breast.TCGA` from the mixOmics repository, revision
+`54ada5c074a34a3466d2f30c54c54e43753170d3`; only the data object is
+downloaded, the package itself is not installed. Expected SHA-256 is pinned
+in `benchmarks/real_data.py`.
 
-Актуальный второй набор — `breast.TCGA` из официального репозитория mixOmics,
-ревизия `54ada5c074a34a3466d2f30c54c54e43753170d3`.
-Объект данных скачивается отдельно, весь пакет mixOmics устанавливать не нужно.
-Источники, SHA-256 и закреплённые версии находятся в `data/sources.json`.
+- X: mRNA, 200 features. Y: miRNA, 184 features.
+- Published split: 150 train / 70 test, kept as is.
+- Each subject is one sample with two paired molecular measurements.
+- Subtype labels are not used as features or for splitting.
 
-- X: mRNA, 200 признаков. Y: miRNA, 184 признака.
-- Исходное разделение: 150 train и 70 test, оно сохраняется.
-- Каждый объект — один образец с двумя парными молекулярными измерениями.
-- Метки Basal/Her2/Luminal A не включаются в признаки и не участвуют в разбиении.
-
-Размеры проверены по самому `.rda`: документация одновременно упоминает 520 и
-200 mRNA, фактически в закреплённом объекте 200. Загрузчик проверяет совпадение
-порядка IDs и столбцов, уникальность IDs, отсутствие пересечения train/test,
-точных парных дубликатов и нечисловых/бесконечных значений. Аудит и IDs сохраняются
-в `research/cache/tcga_export/audit.json` и в основном JSON результатов.
-
-На исходных 150 train проводится внешняя 5-fold оценка с внутренним 5-fold
-подбором штрафов. Отдельная модель подбирает штрафы на всех 150 train, затем
-оценивается один раз на исходных 70 test. Эти test-корреляции находятся в
-`real_holdout.csv`, не входят в mean/std внешних folds и не имеют выдуманного std.
-Наши means/scales обучаются только внутри соответствующего train.
-
-Набор выбран до вычисления его test-корреляций по парности разных assays и
-режиму p>n. Он не является двумя способами кодирования одного изображения.
-Ограничение: авторы уже нормализовали и сильно отфильтровали исходные TCGA данные.
-Поэтому внешний test проверяет переносимость внутри опубликованного поднабора,
-а не полный pipeline обработки сырых измерений или независимую клиническую когорту.
-
-Источники: [официальная документация](https://github.com/mixOmicsTeam/mixOmics/blob/54ada5c074a34a3466d2f30c54c54e43753170d3/man/breast.TCGA.Rd),
-[объект данных](https://github.com/mixOmicsTeam/mixOmics/blob/54ada5c074a34a3466d2f30c54c54e43753170d3/data/breast.TCGA.rda).
-Ссылка на публикацию: Singh et al. (2019), DIABLO,
-[DOI](https://doi.org/10.1093/bioinformatics/bty1054).
-Пакет mixOmics в закреплённой версии распространяется под AGPL-3.
-Сырые данные не включаются в распространяемый код расширения statsmodels.
-
-## UCI Multiple Features (прежний кандидат, исключён из основного benchmark)
-
-Прежний кандидат второго набора. Почти единичные внешние корреляции и две views
-одних изображений дают ограниченный материал для сравнения методов.
-Результаты сохранены в `reports/archive/implementation_2026-11-05/`.
-Полный набор: 2000 объектов, `mfeat-fac` 216 признаков, `mfeat-pix` 240 признаков.
-Соответствие объектов определяется одинаковым номером строки. Метки цифр не
-входят в признаки и не используются для разбиения актуального benchmark.
-
-Источник: Robert P. W. Duin (1998), [DOI](https://doi.org/10.24432/C5HC70),
-[карточка и лицензия CC BY 4.0](https://archive.ics.uci.edu/dataset/72/multiple+features).
-`python -m research.fetch_stage1` скачивает архив, SHA-256 сверяется с
-`data/sources.json`. Сырые данные находятся в игнорируемом `data/raw/`.
-
-Удаляются шесть точных дубликатов одновременно в обеих views с сохранением
-первого вхождения: остаются 1994 объекта. Исходные удалённые индексы:
-774, 1172, 1271, 1272, 1521, 1999. Аудит — `reports/stage1/uci_audit.json`.
-
-Предыдущий benchmark использовал все 1994 уникальных объекта и внешние folds;
-внутри train заново подбирались штрафы. Искусственного train=100 в нём не было.
-Сохранённый ранний UCI-пилот `reports/stage1/uci_pilot.json` использовал
-train=100 и фиксированные штрафы, поэтому его числа не являются результатами
-актуального сравнительного эксперимента.
-
-Идентификаторов авторов/источников отдельных изображений нет. Проверка
-дубликатов не доказывает независимость; это ограничение внешней оценки.
-
-## Общий протокол актуального benchmark
-
-Внешняя 5-fold оценка и внутренний 5-fold подбор штрафов. Все means/scales
-обучаются внутри соответствующего train. Отдельно строится итоговый fit с
-подбором на всех данных; его train correlations не выдаются за внешнее качество.
-Параметры, индексы разбиений, input hashes и результаты находятся в
-`reports/implementation/proposal_results.json`.
+The loader verifies ID order and uniqueness, absence of train/test overlap,
+exact paired duplicates and nonfinite values. Limitation: the published
+subset is already normalised and heavily filtered upstream, so the external
+test measures transferability within that subset, not the full raw-measurement
+pipeline. The dataset was chosen for paired assays and the p>n regime before
+any test correlation was computed.

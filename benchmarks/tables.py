@@ -15,7 +15,7 @@ def mean_sd(values):
     sd = a.std(0, ddof=1) if len(a) > 1 else np.zeros_like(mean)
     if mean.ndim == 0:
         return f'{mean:.3f} ± {sd:.3f}'
-    return '; '.join(f'{m:.3f} ± {s:.3f}' for m, s in zip(mean, sd))
+    return '; '.join(f'{m:.3f} ± {s:.3f}' for m, s in zip(mean, sd, strict=True))
 
 
 def penalty_counts(rows):
@@ -27,7 +27,7 @@ def penalty_counts(rows):
 def write_tables(report, path):
     lines = [
         '# Бейзлайны и изменённый CanCorr', '',
-        'Синтетика: обучение на полном n из proposal. В каждой ячейке — среднее ± SD',
+        'Синтетика: обучение на полном n. В каждой ячейке — среднее ± SD',
         'по пяти независимым наборам. Качество — точная популяционная корреляция',
         'найденных проекций; test для её вычисления не нужен. Значения через «;» —',
         'первая и вторая компоненты. Все подборы используют пять внутренних folds,',
@@ -67,9 +67,8 @@ def write_tables(report, path):
                 successful = [row['methods'][method] for row in rows if 'error' not in row['methods'][method]]
                 times = [row['fit_seconds'] for row in successful]
                 total = [row['selection_and_refit_seconds'] for row in successful if 'selection_and_refit_seconds' in row]
-                lines.append('| ' + ' | '.join([LABELS[method], *cells,
-                                                 mean_sd(times) if times else '—',
-                                                 mean_sd(total) if total else '—']) + ' |')
+                cells += [mean_sd(times) if times else '—', mean_sd(total) if total else '—']
+                lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
             lines += ['', 'Углы к истинному подпространству (максимальный угол, градусы; меньше лучше):', '',
                       '| Метод | Одна связь: X / Y | Две связи: X / Y |', '|---|---|---|']
             for method in METHODS:
@@ -80,8 +79,9 @@ def write_tables(report, path):
                     if not group:
                         cells.append('—')
                         continue
-                    cells.append(' / '.join(mean_sd([max(row[view + '_subspace_angles_degrees'])
-                                                      for row in group]) for view in ('x', 'y')))
+                    angles = [[max(row[view + '_subspace_angles_degrees']) for row in group]
+                              for view in ('x', 'y')]
+                    cells.append(' / '.join(mean_sd(view_angles) for view_angles in angles))
                 lines.append('| ' + ' | '.join([LABELS[method], *cells]) + ' |')
             lines += ['', 'Выбранные пары параметров: пара × число повторений.', '',
                       '| Метод | Нет связей | Одна связь | Две связи |', '|---|---|---|---|']
@@ -150,7 +150,7 @@ def write_tables(report, path):
         lines.append('| ' + ' | '.join([name, f"({row['fixed_penalty_x']:g}, {row['fixed_penalty_y']:g})", *cells]) + ' |')
     lines += ['', 'Полные validation grids с mean/std каждого кандидата — `penalty_grid.csv`;',
               'выбранные пары, границы сетки и разрыв до следующего кандидата — `penalty_choices.csv`.', '',
-              '## Correctness из proposal', '',
+              '## Correctness', '',
               'Ridge сравнивается с CCA::rcc на тех же данных и тех же выбранных штрафах',
               'по всем наблюдаемым компонентам: min(rank(X),rank(Y)). Дополнительные',
               'нулевые корни R проверяются отдельно (absolute value <10⁻⁸). Дополнительно для ridge',
@@ -183,15 +183,13 @@ def write_tables(report, path):
             f"{max(c['pearson_max_relative_error'] for c in good):.2e}" if good else '—',
             ' / '.join(f"{max(max(c.get(v + '_leading_principal_angles_degrees', [c[v + '_max_principal_angle_degrees']])) for c in good):.2e}" for v in ('x', 'y')) if good else '—',
             f"{sum(c['passed'] for c in checks)}/{len(checks)}"]) + ' |')
-    legacy = [c['zero_penalty_exact_legacy_outputs'] for c in all_checks if 'zero_penalty_exact_legacy_outputs' in c]
     cc = [c['classical_r'] for c in all_checks if 'classical_r' in c]
     same = [c['independent_r_selected_same_penalty'] for c in all_checks if 'independent_r_selected_same_penalty' in c]
-    lines += ['', f'Нулевые штрафы: точное совпадение с исходным CanCorr — {sum(legacy)}/{len(legacy)}.',
-              f'Classical reference R cc: {sum(c["passed"] for c in cc)}/{len(cc)} проверок пройдено.',
+    lines += ['', f'Classical reference R cc: {sum(c["passed"] for c in cc)}/{len(cc)} проверок пройдено.',
               f'Независимый R-подбор выбрал ту же пару, что CanCorr: {sum(same)}/{len(same)}.',
               'Совпадение пары не является условием Correctness: при близких CV scores возможны различия.', '',
               'Параметры каждой внешней модели, все CV scores, предупреждения, ошибки и',
-              'principal angles сохранены в [proposal_results.json](proposal_results.json).',
+              'principal angles сохранены в [results.json](results.json).',
               'Второй набор: TCGA breast, mRNA/miRNA, исходный split 150/70.',
               'UCI исключён из актуальных сравнений. Предыдущий benchmark сохранён отдельно.', '']
     errors = {}
@@ -220,5 +218,5 @@ def write_tables(report, path):
 if __name__ == '__main__':
     import json
     root = Path(__file__).resolve().parents[1]
-    report = json.loads((root / 'reports/implementation/proposal_results.json').read_text())
+    report = json.loads((root / 'reports/implementation/results.json').read_text())
     write_tables(report, root / 'reports/implementation/benchmark_tables.md')

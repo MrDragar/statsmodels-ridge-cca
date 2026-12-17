@@ -1,5 +1,5 @@
 {
-  "description": "Dimensions from proposal Table I. Other numerical settings are explicit experiment choices, not values claimed to be in the proposal.",
+  "description": "Fixed experiment settings.",
   "seed": 20261104,
   "repetitions": 5,
   "cv": 5,

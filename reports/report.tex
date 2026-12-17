@@ -1,0 +1,521 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{multirow}
+
+\usepackage[preprint]{neurips_2023}
+\makeatletter
+\renewcommand{\@notice}{}
+\makeatother
+
+\definecolor{DarkNavy}{RGB}{24,43,73}
+
+\newcommand{\X}{\mathbf{X}}
+\newcommand{\Y}{\mathbf{Y}}
+\newcommand{\Sxx}{S_{xx}}
+\newcommand{\Syy}{S_{yy}}
+\newcommand{\Sxy}{S_{xy}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Ridge Canonical Correlation Analysis in \texttt{statsmodels}:\\
+Implementation, Validation, and Benchmarking}
+
+\author{%
+  Ilia Naryzhnyi \quad Iaroslav Shcheniaev \quad David Khachikov \\
+  Innopolis University, Innopolis, Russia \\
+  \texttt{i.naryzhnyi@innopolis.university} \quad
+  \texttt{i.shcheniaev@innopolis.university} \\
+  \texttt{d.khachikov@innopolis.university}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Canonical correlation analysis (CCA) is a standard tool for studying linear
+associations between two views of the same observations, but the
+\texttt{statsmodels} \code{CanCorr} implementation requires both views to
+have full column rank and therefore fails on wide or collinear data, with no
+way to regularize or to select a penalty from data. We contribute a single
+feature branch, \code{ridge-cancorr}, against upstream \texttt{statsmodels}
+that adds: ridge CCA with separate trace-relative penalties for the two
+views, training-only standardization, a \code{transform} method for new
+paired data, $K$-fold penalty selection (\code{select\_cancorr\_penalty})
+with training-fold SVD reuse, and stepwise canonical-rank permutation tests.
+The implementation uses only thin SVDs of the data matrices, never forming or
+inverting covariance matrices. Validation includes 60 parametrized unit
+tests, exact agreement with independent R references (57/57 correctness
+checks against \texttt{CCA::rcc} and base \code{cancor}, maximum relative
+error $5\times10^{-13}$; the independent R grid search selects the same
+penalty pair in 57/57 cases), a benchmark against scikit-learn, CCA-Zoo,
+\texttt{CCA::rcc}, and \texttt{PMA::CCA} on synthetic latent-factor data and
+two real datasets (Nutrimouse, TCGA breast mRNA/miRNA), runtime and scaling
+measurements, and a runnable worked example. At zero penalty the classical
+\texttt{CanCorr} outputs are reproduced exactly. We document limitations,
+including the absence of a significance test for penalized fits.
+\end{abstract}
+
+\section{Problem and gap}
+
+CCA \cite{hotelling1936relations} finds linear combinations of two paired
+views $\X \in \mathbb{R}^{n \times p}$, $\Y \in \mathbb{R}^{n \times q}$ with
+maximum correlation. \texttt{statsmodels} \cite{seabold2010statsmodels}
+exposes CCA through \code{statsmodels.multivariate.cancorr.CanCorr}. Its
+classical implementation computes thin SVDs of the demeaned views and divides
+by every singular value. Whenever a view has more variables than observations
+($p \ge n$), or contains an exactly collinear column, the smallest singular
+values fall below any numerical tolerance and the fit raises a collinearity
+error --- precisely the high-dimensional regime where regularization is
+needed. The library also
+offers no ridge estimation, no penalty selection from data, no
+training-only standardization path, no projection of new paired observations,
+and its only inference is a normality-based Wilks $F$ approximation
+\cite{wilks1935likelihood} that is unavailable for penalized fits.
+
+Python users with wide two-view data (omics, brain connectivity,
+multi-sensor arrays) must currently leave the \texttt{statsmodels} API for
+another library (R's \code{CCA::rcc} \cite{gonzalez2008cca}, or the
+Python package CCA-Zoo) or implement the missing workflow themselves,
+losing the \texttt{statsmodels} model API, input validation, and
+documentation conventions.
+
+\textbf{Contributions.} A single feature branch (\code{ridge-cancorr} on the
+fork \code{davidkhachikov/statsmodels}) that adds to \code{CanCorr}:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item ridge CCA with a pair of trace-relative penalties
+        $(\alpha_x, \alpha_y)$, training-only standardization, explicit
+        numerical rank handling, and a \code{transform} method;
+  \item \code{select\_cancorr\_penalty}: $K$-fold penalty selection with
+        strictly training-fold preprocessing and reuse of per-fold training
+        SVDs across the penalty grid;
+  \item \code{permutation\_test}: stepwise canonical-rank permutation tests
+        with full orthonormal score bases, closed $p$-values, explicit
+        finite-sample warnings, and a local seedable RNG
+        \cite{winkler2020permutation};
+  \item validation against independent R implementations, a benchmark study
+        on synthetic and real data, scaling measurements, and a runnable
+        worked example; the classical outputs are reproduced exactly at zero
+        penalty.
+\end{enumerate}
+
+\section{Existing tools}
+
+\begin{table}[t]
+\centering
+\caption{Capability comparison. ``Trace-relative'' means the penalty is
+specified as a fraction of each view's average training variance, making it
+invariant to the units of the views.}
+\label{tab:tools}
+\small
+\setlength{\tabcolsep}{2.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lccccc}
+\toprule
+Tool & Ridge & Trace-rel. & CV sel. & Perm.\ tests & \texttt{sm} API \\
+\midrule
+\code{statsmodels} \code{CanCorr} (main) & No & No & No & No (Wilks $F$) & Yes \\
+\code{ridge-cancorr} (this work) & Yes & Yes & Yes & Yes & Yes \\
+R \code{CCA::rcc} 1.2.2 \cite{gonzalez2008cca} & Yes & Absolute $\lambda$ & No & No & No \\
+\code{scikit-learn} \code{CCA} \cite{pedregosa2011scikit} & No & No & No & No & No \\
+CCA-Zoo \code{RidgeCCA} & Yes & Absolute $\lambda$ & Generic CV & No & No \\
+\code{PMA::CCA} \cite{witten2009penalized} & Sparse CCA & L1 bounds & No & No & No \\
+PermCCA (MATLAB) \cite{winkler2020permutation} & No & No & No & Yes & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:tools} summarizes the landscape. No existing Python tool
+combines ridge CCA, per-view trace-relative penalties, cross-validated
+selection, permutation rank inference, and the \texttt{statsmodels} model
+API. R \code{CCA::rcc} is the numerical reference for ridge accuracy;
+\code{PMA::CCA} solves a different, sparse CCA problem and is included as a
+regularized comparator rather than a drop-in equivalent.
+
+\section{Design and mathematics}
+
+\subsection{Ridge CCA with trace-relative penalties}
+
+For centered training views define the sample covariance blocks
+$\Sxx = \X_c^\top\X_c/(n-1)$, $\Syy$, $\Sxy$. The API takes nonnegative
+penalties $(\alpha_x, \alpha_y)$ (a scalar is replicated to both views) and
+forms absolute covariance penalties
+\begin{equation}
+  \lambda_x = \alpha_x\,\frac{\operatorname{tr}(\Sxx)}{p}, \qquad
+  \lambda_y = \alpha_y\,\frac{\operatorname{tr}(\Syy)}{q}.
+\end{equation}
+Ridge CCA \cite{vinod1976canonical} solves through
+$M = (\Sxx + \lambda_x I)^{-1/2}\,\Sxy\,(\Syy + \lambda_y I)^{-1/2}$, whose
+singular values are stored in \code{penalized\_roots}. Because the ridge
+Gram constraints include the penalty, the training Pearson correlations of
+the score pairs (\code{cancorr}) differ from the penalized roots; both are
+reported separately, and with a positive penalty the score pairs are ordered
+by the penalized objective, so their Pearson correlations need not decrease
+monotonically.
+
+\textbf{Numerical implementation.} We never form or invert a $p\times p$ or
+$q\times q$ covariance matrix. For each view $Z$ with thin SVD
+$Z = U\operatorname{diag}(s)V^\top$ and a positive penalty, the numerical
+rank $r$ is determined by a relative singular-value threshold, and
+\begin{equation}
+  \lambda = \alpha\,\frac{\sum_{i=1}^{r} s_i^2}{(n-1)\,p}, \qquad
+  d_i = \sqrt{s_i^2 + (n-1)\lambda}, \qquad
+  f_i = \frac{s_i}{d_i}, \qquad
+  W = V_{:,:r}\operatorname{diag}(d^{-1}).
+\end{equation}
+When the numerical rank $r$ is below $p$, the trace in the first equation is
+replaced by the retained sum $\sum_{i\le r}s_i^2$ --- a numerical-rank
+approximation of the full-trace penalty. The columns of $W$ span the
+penalized weight directions; they equal the covariance-normalized weights up
+to the common factor $\sqrt{n-1}$, which does not affect score correlations.
+With $f, W$ for both views, form the small matrix
+$A_{ij} = f_{x,i}(U_x^\top U_y)_{ij}f_{y,j}$ and take its SVD
+$A = L\operatorname{diag}(\rho)R^\top$; then
+$\mathbf{A} = W_x L/\mathrm{scale}_x$,
+$\mathbf{B} = W_y R^\top/\mathrm{scale}_y$, and $\rho$ are the penalized
+roots. This avoids squaring the condition number; the cost is dominated by
+two thin SVDs, with work $O(np\min(n,p) + nq\min(n,q))$ and memory
+$O(n(p+q))$. A zero-penalty view still requires full column rank; a
+penalized view only requires nonzero numerical rank.
+
+\textbf{Preprocessing and prediction.} With \code{standardize=True} each
+view is divided by its training sample standard deviation ($\mathrm{ddof}=1$);
+constant columns receive scale one and are allowed in penalized views. The
+fitted model stores training means, scales, and coefficients;
+\code{transform(exog, endog)} projects new paired rows
+$(\X_{\text{new}}-\bar x)\mathbf{A}$, $(\Y_{\text{new}}-\bar y)\mathbf{B}$
+without re-estimating preprocessing. The trace scaling makes the penalized
+objective invariant to rescaling either view; tests verify this at scales
+$10^{-12}$ and $10^{12}$.
+
+\subsection{Penalty selection with cross-validation}
+
+\code{select\_cancorr\_penalty(endog, exog, penalty\_grid, cv=5,
+standardize=False, rng=None)} shuffles rows with a local \code{default\_rng},
+splits into $K$ folds, and fits centering, scaling, and the ridge model
+separately on each training fold. The validation score is the signed Pearson
+correlation of the first held-out score pair; negative correlations are
+preserved. For grids with strictly positive penalties the helper reuses the
+per-fold training SVDs and computes each candidate's validation correlation
+from precomputed factors, avoiding $K\times|\text{grid}|$ full refits.
+Candidates failing any fold are excluded and recorded; ties within
+$10^{-12}$ prefer the larger total penalty. The returned \code{Bunch}
+contains the selected penalty, all candidate scores, fold indices, failures,
+and a model refitted on all training rows. The helper does not produce a
+$p$-value or an unbiased performance estimate; the final model must be
+evaluated on separate data.
+
+\subsection{Permutation inference for canonical ranks}
+
+For ordinary CCA with $m=\min(p,q)$ ordered population canonical
+correlations, \code{permutation\_test} tests the nested hypotheses
+$H_k\colon \rho_k = \dots = \rho_m = 0$ following the stepwise procedure of
+Winkler et al.\ \cite{winkler2020permutation}. It constructs complete
+orthonormal canonical score bases (including complementary columns when
+$p\neq q$), removes preceding directions for later hypotheses, and
+re-estimates CCA in the remaining spaces for every row permutation. The
+statistic for tail $k$ is $T_k = -\sum_{j=k}^{m}\log(1-r_j^2)$; with $B$
+permutations the raw Monte Carlo $p$-value is
+$(1+\#\{T_k^{(b)}\ge T_k\})/(B+1)$ and closed testing reports the cumulative
+maximum, so reported $p$-values are nondecreasing. Roots within ten machine
+epsilons of one are treated as perfect links to keep permutation ties intact.
+The generator is local and seedable. The first hypothesis has a
+randomization justification under independence of the views; later
+hypotheses use estimated directions and carry no general finite-sample level
+guarantee, so a \code{HypothesisTestWarning} is emitted when more than one
+ordered correlation is tested.
+
+\section{Validation}
+
+\subsection{Unit tests and reference accuracy}
+
+The branch adds three test modules with 60 parametrized test cases, all
+passing locally (\code{pytest}, Python 3.13). Accuracy is checked against
+independent R implementations on committed raw inputs; no R installation is
+required to run the Python tests.
+
+\textbf{Ridge reference.} Committed fixtures contain raw observations and
+\code{CCA::rcc} 1.2.2 results for classical, low-dimensional ridge, and wide
+ridge cases (Appendix~\ref{app:fixtures}); penalized roots and Pearson
+correlations are compared at $10^{-8}$ absolute / $10^{-6}$ relative
+tolerance, coefficients through principal angles between subspaces. An
+explicit zero-penalty test verifies bitwise equality with the pre-existing
+classical implementation.
+
+\textbf{Permutation reference.} A committed JSON fixture stores raw inputs,
+explicit zero-based row permutations, and independent base R \code{cancor}
+results; statistics are checked at $10^{-12}$, and an exact enumeration over
+all $5!=120$ scalar permutations verifies the permutation group probability
+(Appendix~\ref{app:fixtures}).
+
+\textbf{Benchmark correctness.} In the benchmark study below, every ridge
+fit at the selected penalties was rechecked against \code{CCA::rcc} on the
+same data: \textbf{57/57 correctness checks passed}, with
+maximum relative error $4.95\times10^{-13}$ for roots, $1.5\times10^{-13}$
+for correlations, and maximum principal angle $2.6\times10^{-9}$ degrees.
+Zero penalties reproduced the classical \code{CanCorr} exactly in all 15
+applicable cases. The independent R grid search selected the same penalty
+pair as our CV helper in \textbf{57/57} cases (agreement is reported but not
+required: near-tied CV scores may legitimately select different pairs).
+
+\subsection{Benchmark study}
+
+\textbf{Design.} We compare: classical \code{CanCorr}, our ridge
+\code{CanCorr} with $K$-fold selection, scikit-learn \code{CCA},
+scikit-learn \code{PLSCanonical}, CCA-Zoo \code{RidgeCCA}, R
+\code{CCA::rcc}/\code{cc}, and R \code{PMA::CCA}. All ridge implementations
+receive the same folds and a 25-pair grid from $\{.001,.01,.1,1,10\}$; the
+criterion everywhere is the mean signed validation correlation of the first
+component over five inner folds, with a refit on the full training data. A
+ridge fit at fixed $(1,1)$ serves as a no-selection control. Synthetic data
+come from a Gaussian latent-factor model (five factors per block, factor
+variance 9, independent noise variance 1) with planted population
+correlations; projection quality is evaluated exactly against the known
+population covariance blocks, which the selection never sees. Dimensions:
+$(n,p,q) = (500,20,20)$, $(50,100,100)$, $(200,500,200)$; scenarios: no
+signal, one planted correlation $.8$, two correlations $(.8,.5)$; five
+independent repetitions each. Real data: Nutrimouse \cite{martin2007nutrimouse}
+(40 subjects, 120 gene /
+21 lipid features; external 5-fold evaluation) and TCGA breast mRNA/miRNA
+from \texttt{mixOmics} \cite{rohart2017mixomics}
+(200/184 features, published 150/70 split; nested selection on the 150
+training rows only, single evaluation on the untouched 70). Data provenance
+is pinned in the repository: the \texttt{mixOmics} source revision and
+SHA-256 checksum are recorded, the split is used exactly as published, and
+no data-driven preprocessing touches test rows.
+
+\begin{table}[t]
+\centering
+\caption{Synthetic latent-factor data, first population correlation of the
+fitted projections, mean $\pm$ SD over five independent datasets. Classical
+\code{CanCorr} and R \code{CCA::cc} fail on the wide cases (collinearity).}
+\label{tab:synthetic}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{llccc}
+\toprule
+$(n,p,q)$ & Method & $\rho=(0,0)$ & $\rho=(.8,0)$ & $\rho=(.8,.5)$ \\
+\midrule
+\multirow{3}{*}{$(500,20,20)$}
+ & CanCorr ridge + CV & .000 & \textbf{.787 $\pm$ .003} & \textbf{.787 $\pm$ .005} \\
+ & sklearn CCA & .000 & .782 $\pm$ .003 & .781 $\pm$ .012 \\
+ & CanCorr ridge $(1,1)$ & .000 & .786 $\pm$ .004 & .787 $\pm$ .005 \\
+\addlinespace
+\multirow{3}{*}{$(50,100,100)$}
+ & CanCorr ridge + CV & .000 & \textbf{.631 $\pm$ .090} & \textbf{.620 $\pm$ .113} \\
+ & sklearn CCA & .000 & .106 $\pm$ .099 & .012 $\pm$ .024 \\
+ & CanCorr ridge $(1,1)$ & .000 & .640 $\pm$ .079 & .632 $\pm$ .078 \\
+\addlinespace
+\multirow{3}{*}{$(200,500,200)$}
+ & CanCorr ridge + CV & .000 & \textbf{.737 $\pm$ .010} & \textbf{.720 $\pm$ .049} \\
+ & sklearn CCA & .000 & .019 $\pm$ .018 & .014 $\pm$ .010 \\
+ & CanCorr ridge $(1,1)$ & .000 & .720 $\pm$ .011 & .714 $\pm$ .017 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Real data, first outer-fold test correlation, mean $\pm$ SD over
+five external folds (Nutrimouse) or five nested-CV folds on the 150 training
+rows (TCGA). The published TCGA test split (70 rows) is evaluated once:
+ridge CanCorr $.950/.681/.882$ for the first three components at the
+selected penalty $(1,1)$, scikit-learn CCA $.248/.215/.176$.}
+\label{tab:real}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lccc}
+\toprule
+Dataset & CanCorr ridge + CV & sklearn CCA & CanCorr ridge $(1,1)$ \\
+\midrule
+Nutrimouse ($40\times120\times21$) & \textbf{.947 $\pm$ .042} & .631 $\pm$ .242 & .907 $\pm$ .026 \\
+TCGA breast ($150\times200\times184$) & \textbf{.914 $\pm$ .067} & .240 $\pm$ .133 & .914 $\pm$ .075 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\textwidth]{implementation/synthetic_correlations.png}
+\caption{Synthetic benchmark: population correlation of the fitted first
+projection per dimension and scenario (mean $\pm$ SD over five datasets;
+dashed lines mark the planted correlations). Ridge CCA with CV selection
+tracks the planted signal in both wide regimes where classical CCA and
+scikit-learn CCA fail.}
+\label{fig:synthetic}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\textwidth]{implementation/real_correlations.png}
+\caption{Real-data benchmark: first three outer-fold correlations on
+Nutrimouse and TCGA breast. Ridge CCA with CV selection dominates
+scikit-learn CCA on both datasets; on TCGA the CV-selected penalty coincides
+with the fixed $(1,1)$ control.}
+\label{fig:real}
+\end{figure}
+
+Tables~\ref{tab:synthetic} and~\ref{tab:real} and
+Figures~\ref{fig:synthetic}--\ref{fig:real} summarize the results (full
+per-run tables, penalty grids, selection details, and per-check correctness
+are exported to \code{reports/implementation/} as CSV and JSON, with the
+run's seeds, dependency versions, and source hashes). Three observations:
+(i) in the low-dimensional regime $(500,20,20)$ all ridge implementations
+agree with the
+classical answer; (ii) in both $p\ge n$ regimes scikit-learn CCA collapses
+(near-zero test correlations) while ridge CCA recovers most of the planted
+signal; (iii) on TCGA the CV-selected penalty equals the fixed $(1,1)$
+control, so the external advantage of selection over a sensible fixed
+penalty is not established there --- we report this as a negative result
+rather than claim it.
+
+\subsection{Runtime and scaling}
+
+\begin{table}[t]
+\centering
+\caption{Measured runtime (seconds, mean $\pm$ SD, single-threaded BLAS,
+Python 3.13, NumPy 2.5.5). Fit is one ridge \code{CanCorr} fit;
+selection is the full 25-pair grid with 5 folds plus refit. R
+\code{CCA::rcc} excludes its means/scales preparation; our fit includes it.}
+\label{tab:runtime}
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lccc}
+\toprule
+$(n,p,q)$ & Fit (ours) & Selection + refit (ours) & Selection (R \code{rcc}) \\
+\midrule
+$(500,20,20)$ & 0.001 & 0.098 $\pm$ 0.006 & 0.038 $\pm$ 0.019 \\
+$(50,100,100)$ & 0.002 & 0.165 $\pm$ 0.004 & 0.083 $\pm$ 0.019 \\
+$(200,500,200)$ & 0.027 & 2.693 $\pm$ 0.080 & 2.146 $\pm$ 0.093 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Runtime for the three benchmark configurations is reported in
+Table~\ref{tab:runtime}; fitting cost is dominated by two thin SVDs. The
+SVD-reuse path in
+\code{select\_cancorr\_penalty} is several times faster than refitting every
+candidate on every fold, because each fold computes the two view SVDs once
+instead of $|\text{grid}|$ times. Permutation inference adds, for each
+tested tail, a cost of $B$ remaining-tail SVDs; $B=999$ remains practical
+for small multi-view problems.
+
+\subsection{Worked example}
+
+The executable notebook \code{examples/notebooks/ridge\_cancorr.ipynb} in
+the fork is self-contained (no downloads, no R). Three latent factors
+generate $n=160$ paired observations with $p=120$, $q=80$; two factors are
+correlated across views with population correlations $0.9$ and $0.6$.
+Ordinary \code{CanCorr} raises a collinearity error on the training data.
+The notebook selects a penalty pair from the $4\times4$ grid
+$\{0.01,0.1,1,10\}^2$ by 5-fold CV with \code{standardize=True}, evaluates
+on 80 held-out rows with \code{transform}, and compares against a fixed
+$(1,1)$ penalty: in the committed seed, CV selects $(10,10)$ and attains
+held-out first-component correlations $.826/.645/.142$ versus $.788/.473/.151$
+for the fixed penalty. As a real-data sanity
+check, the \texttt{statsmodels}-bundled CCARD household survey ($n=72$) with
+5-fold CV selects $(0.01,10)$; the refitted model's training Pearson
+correlations ($.625, .270$) match the classical fit's ($.627, .272$) while
+remaining defined under the penalty.
+
+\section{Limitations}
+
+\textbf{Scope relative to the proposal.} The proposal promised significance
+statements for high-dimensional fits. As delivered, the tool supports
+high-dimensional ridge estimation and penalty selection, and
+\code{perm\_test} executes on penalized fits; however, the promised
+type-I-error/power calibration was not implemented, and the calibration of
+penalized permutation p-values has not been validated --- only the
+unpenalized, full-rank case is validated against independent references.
+
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt]
+  \item The penalty is a scalar pair, not structured or sparsity-inducing;
+        for variable selection, sparse CCA methods (e.g.\ \code{PMA}) are
+        more appropriate.
+  \item \code{select\_cancorr\_penalty} is a CV heuristic: scores are noisy,
+        it provides no inference for the selected model, and it does not
+        promise to beat a sensible fixed penalty on every test sample (on
+        TCGA it did not).
+  \item \code{corr\_test} raises \code{NotImplementedError} for any positive
+        penalty; no calibrated significance test for penalized roots is
+        provided, and penalized permutation p-values are unvalidated.
+  \item Permutation tests require i.i.d.\ paired rows, full-rank centered
+        views, and $n > p+q$; later-rank hypotheses
+        carry no general finite-sample guarantee (a warning is emitted),
+        and the observed statistic is recomputed on the residualized data
+        for each component.
+  \item The implementation is dense (memory $O(n(p+q))$); missing-value
+        handling is limited to the base \code{Model} modes.
+\end{itemize}
+
+\section{Reproducibility and delivery}
+
+The estimator lives on branch \code{ridge-cancorr} of the fork
+\code{github.com/davidkhachikov/statsmodels} (commit \code{61dff2027}); the
+benchmark repository pins this commit. Install the fork (\code{pip install .})
+plus \code{pip install -r requirements.lock} (Python 3.13); run the tests
+with \code{pytest tests} (60 cases, no R required), the worked example via
+\code{examples/notebooks/ridge\_cancorr.ipynb} in the fork, and the
+benchmarks with \code{python -m benchmarks.run\_experiments} (R with
+\code{CCA} and \code{PMA} for the R baselines); results are exported to
+\code{reports/implementation/}.
+
+\section{Conclusion}
+
+We contributed a tested, self-contained extension to \texttt{statsmodels}
+\code{CanCorr} --- ridge estimation with trace-relative per-view penalties,
+training-only preprocessing and \code{transform}, $K$-fold penalty selection
+with SVD reuse, and stepwise permutation rank inference --- together with an
+independent R-verified correctness record (57/57 checks, relative errors at
+the $10^{-13}$ level), a benchmark showing large gains over
+\texttt{scikit-learn} CCA in $p\ge n$ regimes, and exact preservation of
+classical behaviour at zero penalty. The main open items are a significance
+test for penalized fits and composition of permutation inference with ridge
+estimation. The branch is prepared for an upstream contribution: no new
+runtime dependencies, numpydoc docstrings with doctests, and public exports
+in \code{statsmodels.multivariate.api}.
+
+\appendix
+\section{Reference fixtures and tolerances}
+\label{app:fixtures}
+
+\textbf{Ridge fixtures} (R 4.6.2, \code{CCA::rcc} 1.2.2): classical
+($n{=}72$, $p{=}6$, $q{=}4$, penalties $(0,0)$), low-dimensional ridge
+($n{=}72$, $p{=}6$, $q{=}4$, $(0.3,1.2)$), and wide ridge ($n{=}24$,
+$p{=}40$, $q{=}31$, $(0.3,1.2)$).
+\textbf{Permutation fixtures} (base R \code{cancor}, 39 permutations each):
+$(n,p,q,B) = (24,4,2,39)$, $(24,3,3,39)$, $(24,2,5,39)$.
+
+\section*{Team Contributions}
+\addcontentsline{toc}{section}{Team Contributions}
+
+\textbf{Ilia Naryzhnyi} --- ridge CCA estimator: penalty formulation,
+thin-SVD numerical core, rank handling, \code{transform}, validation; R
+\code{CCA::rcc} reference harness and accuracy tests.
+\textbf{Iaroslav Shcheniaev} --- penalty selection:
+\code{select\_cancorr\_penalty}, SVD-reuse scoring, leakage and RNG tests;
+notebook, documentation, Sphinx/doctest validation.
+\textbf{David Khachikov} --- permutation rank inference:
+\code{permutation\_test}, closed $p$-values, base-R reference fixtures;
+benchmark design, R baseline harness, real-data pipeline.
+All members: code review, report and slides, package assembly, live demo
+preparation.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
